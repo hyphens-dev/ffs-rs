@@ -1,0 +1,43 @@
+[package]
+name = "ffs-rs"
+version = "0.1.0"
+edition = "2021"
+description = "独立实现的文件夹比较与同步工具（GPUI 界面，非 FreeFileSync 官方）"
+
+[dependencies]
+gpui-kit = "0.12"
+# 直接依赖仅为启用 test-support，暴露离屏 Window::render_to_image，
+# 供 CI 截图模式（--screenshots）使用；与 gpui-kit 已引入的是同一套 crate，
+# 靠 feature unification 生效（同 groove-rs）。
+gpui = { package = "gpui-pre", version = "0.3.15", features = ["test-support"] }
+gpui_platform = { package = "gpui-pre-platform", version = "0.3.15", features = ["test-support"] }
+# 引擎保留文件修改时间用。
+filetime = "0.2"
+# 差异列表里把 SystemTime 格式化为本地时间。
+chrono = "0.4"
+smol = "2"
+
+# 原生文件夹选择器。按平台拆开，避免 Linux 的 portal/gtk 依赖污染
+# Windows 交叉编译：Windows 后端只依赖 windows-sys，可从 Linux 交叉编译；
+# Linux 用 xdg-portal（纯 Rust 的 ashpd，不需要系统 gtk3 开发库），
+# 运行时无 portal 时 pick_folder 返回 None，界面会提示手动输入路径。
+[target.'cfg(windows)'.dependencies]
+rfd = "0.14"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rfd = "0.14"
+
+# Linux 不引 rfd：其 xdg-portal 后端（zbus）在当前 feature 组合下编译失败；
+# 界面在 Linux 上改调系统 zenity/kdialog，缺失时提示手动输入。
+
+[patch.crates-io]
+gpui-pre-macros = { path = "vendor/gpui-pre-macros" }
+# 内嵌 HLSL 源码并在运行时编译，使 Windows 二进制自包含，
+# 且能在 Linux 上交叉编译（不需要 Windows 专属的 fxc）。同 groove-rs。
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+
+# opt-level=1 是刻意的：groove-rs 在 opt-level=3 的 Windows 构建曾在
+# gpui-base VirtualList 析构时触发 use-after-free（启动即 0xC0000005）。
+# 上游修复前 release 保持 1。
+[profile.release]
+opt-level = 1
