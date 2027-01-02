@@ -33,7 +33,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable, StyledExt, Theme, ThemeMode, TitleBar};
+use gpui_kit::component::{ActiveTheme, Disableable, StyledExt, Theme, ThemeMode, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use smol::Timer;
@@ -43,7 +43,17 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-gpui_kit::actions!(ffs, [QuitApp]);
+gpui_kit::actions!(
+    ffs,
+    [
+        QuitApp,
+        CompareHotkey,
+        SyncHotkey,
+        ToggleTheme,
+        FocusFilter,
+        SwapDirsHotkey,
+    ]
+);
 
 /// 差异列表最多渲染的行数；超出只显示总数提示，避免大目录卡死界面。
 const MAX_ROWS: usize = 500;
@@ -52,46 +62,105 @@ const MAX_LOG_LINES: usize = 1000;
 /// 时间容差（秒）：兼容 FAT 等粗粒度文件系统，与引擎默认口径一致。
 const TIME_TOLERANCE_SECS: u64 = 2;
 
-// ---------- 配色（浅色，同步工具常用的清爽风格） ----------
+// ---------- 配色：Argus 语义色板（浅色 / 深色） ----------
+// 取自 Ray-lea/Argus resources/theme.json 的设计 token：
+// 透明层叠的控件面、强调色淡底 + 行首竖条的选中语义、珊瑚红破坏性操作。
 
 fn c(hex: u32) -> Hsla {
     rgb(hex).into()
 }
-fn col_bg() -> Hsla {
-    c(0xf2f4f7)
+
+#[derive(Clone, Copy)]
+struct Palette {
+    accent: Hsla,
+    ink: Hsla,
+    muted: Hsla,
+    faint: Hsla,
+    bg: Hsla,
+    surface: Hsla,
+    surface_strong: Hsla,
+    row_alt: Hsla,
+    stroke: Hsla,
+    stroke_strong: Hsla,
+    selected: Hsla,
+    danger: Hsla,
+    danger_tint: Hsla,
+    ok: Hsla,
+    warn: Hsla,
+    info: Hsla,
 }
-fn col_panel() -> Hsla {
-    c(0xffffff)
+
+impl Palette {
+    fn light() -> Self {
+        let surface = c(0xffffff);
+        let accent = c(0x0067c0);
+        let danger = c(0xc42b1c);
+        let warn = c(0xc27a00);
+        Self {
+            accent,
+            ink: c(0x1b1c22),
+            muted: c(0x5b5f6d),
+            faint: c(0x8e92a0),
+            bg: c(0xf3f3f3),
+            surface,
+            surface_strong: c(0xfafbfc),
+            row_alt: c(0xf7f8fa),
+            stroke: Hsla {
+                a: 0.09,
+                ..c(0x000000)
+            },
+            stroke_strong: Hsla {
+                a: 0.16,
+                ..c(0x000000)
+            },
+            // Argus SELECTED_TINT = 0.15：强调色淡底叠在卡片底色上
+            selected: surface.blend(Hsla { a: 0.15, ..accent }),
+            danger,
+            danger_tint: surface.blend(Hsla { a: 0.10, ..danger }),
+            ok: c(0x2f9e44),
+            warn,
+            info: c(0x0a8bbd),
+        }
+    }
+
+    fn dark() -> Self {
+        let surface = c(0x282a2f);
+        let accent = c(0x4cc2ff);
+        let danger = c(0xff6a5c);
+        let warn = c(0xf4b446);
+        Self {
+            accent,
+            ink: c(0xf1f2f6),
+            muted: c(0xa9adbb),
+            faint: c(0x6f7384),
+            bg: c(0x202020),
+            surface,
+            surface_strong: c(0x2d2f35),
+            row_alt: c(0x2c2e34),
+            stroke: Hsla {
+                a: 0.09,
+                ..c(0xffffff)
+            },
+            stroke_strong: Hsla {
+                a: 0.16,
+                ..c(0xffffff)
+            },
+            selected: surface.blend(Hsla { a: 0.15, ..accent }),
+            danger,
+            danger_tint: surface.blend(Hsla { a: 0.12, ..danger }),
+            ok: c(0x6fdc8c),
+            warn,
+            info: c(0x46cff4),
+        }
+    }
 }
-fn col_border() -> Hsla {
-    c(0xd8dee6)
-}
-fn col_text() -> Hsla {
-    c(0x1c2733)
-}
-fn col_secondary() -> Hsla {
-    c(0x5b6b7c)
-}
-fn col_dim() -> Hsla {
-    c(0x8a97a5)
-}
-fn col_accent() -> Hsla {
-    c(0x0e7c5b)
-}
-fn col_danger() -> Hsla {
-    c(0xc0392b)
-}
-fn col_warn() -> Hsla {
-    c(0xb7791f)
-}
-fn col_row_alt() -> Hsla {
-    c(0xf7f9fb)
-}
-fn col_row_conflict() -> Hsla {
-    c(0xfdf0ec)
-}
-fn col_banner() -> Hsla {
-    c(0xfdecea)
+
+fn palette(cx: &App) -> Palette {
+    if cx.theme().mode == ThemeMode::Dark {
+        Palette::dark()
+    } else {
+        Palette::light()
+    }
 }
 
 // ---------- 界面内部枚举（镜像引擎枚举，避免要求引擎实现 Clone/Copy） ----------
@@ -269,7 +338,14 @@ fn main() {
                 )) as &'static [u8]),
             ]);
             Theme::change(ThemeMode::Light, None, cx);
-            cx.bind_keys([KeyBinding::new("alt-f4", QuitApp, None)]);
+            cx.bind_keys([
+                KeyBinding::new("alt-f4", QuitApp, None),
+                KeyBinding::new("f5", CompareHotkey, None),
+                KeyBinding::new("f6", SyncHotkey, None),
+                KeyBinding::new("ctrl-f", FocusFilter, None),
+                KeyBinding::new("ctrl-d", ToggleTheme, None),
+                KeyBinding::new("ctrl-shift-s", SwapDirsHotkey, None),
+            ]);
             cx.on_action(|_: &QuitApp, cx: &mut App| cx.quit());
 
             let options = WindowOptions {
@@ -426,26 +502,89 @@ fn kind_label(kind: &DiffKind) -> &'static str {
 
 /// 按当前模式解读一条差异的同步方向：返回 (方向符号, 符号颜色)。
 /// → 左到右，← 右到左，= 无动作，✕ 删除右侧，⚠ 冲突/需注意，— 跳过。
-fn direction(mode: ModeUi, kind: &DiffKind) -> (&'static str, Hsla) {
+fn direction(mode: ModeUi, kind: &DiffKind, p: Palette) -> (&'static str, Hsla) {
     match kind {
-        DiffKind::OnlyLeft => ("→", col_accent()),
+        DiffKind::OnlyLeft => ("→", p.accent),
         DiffKind::OnlyRight => match mode {
-            ModeUi::TwoWay => ("←", col_accent()),
-            ModeUi::Mirror => ("✕", col_danger()),
-            ModeUi::Update => ("—", col_dim()),
+            ModeUi::TwoWay => ("←", p.accent),
+            ModeUi::Mirror => ("✕", p.danger),
+            ModeUi::Update => ("—", p.faint),
         },
-        DiffKind::LeftNewer => ("→", col_accent()),
+        DiffKind::LeftNewer => ("→", p.accent),
         DiffKind::RightNewer => match mode {
-            ModeUi::TwoWay => ("←", col_accent()),
+            ModeUi::TwoWay => ("←", p.accent),
             // 镜像以左侧为准：右侧较新也会被左侧覆盖。
-            ModeUi::Mirror => ("→", col_warn()),
+            ModeUi::Mirror => ("→", p.warn),
             // 更新不回写、也不覆盖右侧较新文件。
-            ModeUi::Update => ("—", col_dim()),
+            ModeUi::Update => ("—", p.faint),
         },
-        DiffKind::Conflict | DiffKind::TypeMismatch | DiffKind::CaseConflict => ("⚠", col_danger()),
-        DiffKind::Same => ("=", col_dim()),
+        DiffKind::Conflict | DiffKind::TypeMismatch | DiffKind::CaseConflict => ("⚠", p.danger),
+        DiffKind::Same => ("=", p.faint),
     }
 }
+
+/// 侧栏「概览」中的差异类别筛选（对标 FreeFileSync 的类别显示开关）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CategoryFilter {
+    All,
+    OnlyLeft,
+    OnlyRight,
+    LeftNewer,
+    RightNewer,
+    Problem,
+    Same,
+}
+
+impl CategoryFilter {
+    fn matches(self, kind: &DiffKind) -> bool {
+        match self {
+            CategoryFilter::All => true,
+            CategoryFilter::OnlyLeft => matches!(kind, DiffKind::OnlyLeft),
+            CategoryFilter::OnlyRight => matches!(kind, DiffKind::OnlyRight),
+            CategoryFilter::LeftNewer => matches!(kind, DiffKind::LeftNewer),
+            CategoryFilter::RightNewer => matches!(kind, DiffKind::RightNewer),
+            CategoryFilter::Problem => matches!(
+                kind,
+                DiffKind::Conflict | DiffKind::TypeMismatch | DiffKind::CaseConflict
+            ),
+            CategoryFilter::Same => matches!(kind, DiffKind::Same),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            CategoryFilter::All => "全部",
+            CategoryFilter::OnlyLeft => "仅左侧",
+            CategoryFilter::OnlyRight => "仅右侧",
+            CategoryFilter::LeftNewer => "左侧较新",
+            CategoryFilter::RightNewer => "右侧较新",
+            CategoryFilter::Problem => "冲突/异常",
+            CategoryFilter::Same => "相同",
+        }
+    }
+
+    fn dot(self, p: Palette) -> Hsla {
+        match self {
+            CategoryFilter::All => p.accent,
+            CategoryFilter::OnlyLeft => p.info,
+            CategoryFilter::OnlyRight => p.warn,
+            CategoryFilter::LeftNewer => p.accent,
+            CategoryFilter::RightNewer => p.ok,
+            CategoryFilter::Problem => p.danger,
+            CategoryFilter::Same => p.faint,
+        }
+    }
+}
+
+const CATEGORIES: [CategoryFilter; 7] = [
+    CategoryFilter::All,
+    CategoryFilter::OnlyLeft,
+    CategoryFilter::OnlyRight,
+    CategoryFilter::LeftNewer,
+    CategoryFilter::RightNewer,
+    CategoryFilter::Problem,
+    CategoryFilter::Same,
+];
 
 /// 精确统计计划中的删除动作数（镜像删除确认、备份开关拦截都以此为准）。
 fn count_deletes(plan: &[PlannedAction]) -> usize {
@@ -691,6 +830,14 @@ struct SyncApp {
     log: Vec<String>,
     log_scroll: ScrollHandle,
     diff_scroll: ScrollHandle,
+    /// 侧栏类别筛选（对应原软件概览面板的类别显示开关）。
+    category_filter: CategoryFilter,
+    /// 选中的原始差异索引（Argus 选中语义：强调色淡底 + 行首竖条）。
+    selected_diff: Option<usize>,
+    /// 同步设置卡片是否展开（Argus 卡片可折叠交互）。
+    settings_open: bool,
+    /// 底部日志面板是否展开。
+    log_open: bool,
     /// 选择器回填的路径：poll 轮询里没有 Window，set_value 需要 Window，
     /// 先存这里，render 时（有 Window）再写入输入框。
     pending_left: Option<String>,
@@ -833,6 +980,10 @@ impl SyncApp {
             log: Vec::new(),
             log_scroll: ScrollHandle::new(),
             diff_scroll: ScrollHandle::new(),
+            category_filter: CategoryFilter::All,
+            selected_diff: None,
+            settings_open: false,
+            log_open: true,
             pending_left: None,
             pending_right: None,
             _subscriptions: subscriptions,
@@ -950,6 +1101,7 @@ impl SyncApp {
                             })
                             .count();
                         self.diffs = diffs;
+                        self.selected_diff = None;
                         self.compared = Some((left, right));
                         self.stale = false;
                         self.confirm_pending = false;
@@ -1227,6 +1379,39 @@ impl SyncApp {
         }
     }
 
+    fn on_compare_hotkey(&mut self, _: &CompareHotkey, _: &mut Window, cx: &mut Context<Self>) {
+        self.start_compare(cx);
+    }
+
+    fn on_sync_hotkey(&mut self, _: &SyncHotkey, _: &mut Window, cx: &mut Context<Self>) {
+        self.start_sync(cx);
+    }
+
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        let next = if cx.theme().mode == ThemeMode::Dark {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        Theme::change(next, None, cx);
+        cx.notify();
+    }
+
+    fn on_toggle_theme(&mut self, _: &ToggleTheme, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_theme(cx);
+    }
+
+    fn on_focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = true;
+        let focus = self.exclude_input.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn on_swap_hotkey(&mut self, _: &SwapDirsHotkey, window: &mut Window, cx: &mut Context<Self>) {
+        self.swap_dirs(window, cx);
+    }
+
     fn status_text(&self) -> String {
         match self.busy {
             Busy::Comparing => "比较中…".into(),
@@ -1254,47 +1439,581 @@ impl SyncApp {
 }
 
 // ---------- 界面渲染 ----------
+// 布局参照 FreeFileSync 11.x：顶部 Compare/Filter/Synchronize 工具栏、
+// 左侧配置/概览边栏、双目录选择与左右对照网格（中央方向列）、底部统计与日志。
+// 视觉与交互参照 Ray-lea/Argus：Fluent 语义色板、强调色淡底 + 行首竖条的
+// 选中态、等宽数字与路径、浅/深色主题、可折叠设置卡片、稳定列表与键盘快捷键。
 
 impl SyncApp {
-    /// 一行目录选择：标签 + 路径输入框 + 浏览按钮。
-    fn path_row(
-        &self,
-        label: &'static str,
-        input: Entity<InputState>,
-        side: Side,
-        browse_id: &'static str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn category_count(&self, filter: CategoryFilter) -> usize {
+        self.diffs
+            .iter()
+            .filter(|d| filter.matches(&d.kind))
+            .count()
+    }
+
+    fn folder_short_name(path: &str, fallback: &str) -> String {
+        let trimmed = path.trim().trim_end_matches(['\\', '/']);
+        match trimmed.rsplit(['\\', '/']).next() {
+            Some(name) if !name.is_empty() => name.to_string(),
+            _ => fallback.to_string(),
+        }
+    }
+
+    fn mono_family() -> &'static str {
+        if cfg!(windows) {
+            "Cascadia Mono"
+        } else {
+            "DejaVu Sans Mono"
+        }
+    }
+
+    /// 顶部工具栏（Argus 48px 高度，主操作醒目、主题可切换）。
+    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let dark = cx.theme().mode == ThemeMode::Dark;
         let busy = self.busy != Busy::Idle;
+        let can_sync =
+            !busy && self.compared.is_some() && !self.stale && self.plan_len.unwrap_or(0) > 0;
+        let sync_label = if self.confirm_pending {
+            format!("确认同步（删除 {} 项）", self.delete_count)
+        } else {
+            "同步".to_string()
+        };
+
         div()
+            .h(px(48.))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .gap_2()
+            .px_4()
+            .bg(p.surface_strong)
+            .border_b_1()
+            .border_color(p.stroke_strong)
+            // 品牌标识：Argus 风格强调色竖条
+            .child(div().w(px(4.)).h(px(22.)).rounded(px(2.)).bg(p.accent))
             .child(
                 div()
-                    .w(px(64.))
-                    .flex_shrink_0()
-                    .text_sm()
+                    .text_base()
                     .font_semibold()
-                    .child(label),
+                    .text_color(p.ink)
+                    .child("ffs-rs"),
             )
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&input).w_full().h(px(34.)).disabled(busy)),
+                    .ml_1()
+                    .text_xs()
+                    .text_color(p.faint)
+                    .child("文件夹比较与同步 · 独立实现"),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("compare")
+                    .label(if self.busy == Busy::Comparing {
+                        "比较中…"
+                    } else {
+                        "比较"
+                    })
+                    .primary()
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.start_compare(cx))),
             )
             .child(
-                Button::new(browse_id)
-                    .label("浏览…")
-                    .disabled(busy)
-                    .on_click(cx.listener(move |this, _, _, cx| this.browse(side, cx))),
+                Button::new("toggle-filter")
+                    .label("筛选")
+                    .when(self.settings_open, |b| b.secondary())
+                    .when(!self.settings_open, |b| b.ghost())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_open = !this.settings_open;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("toggle-settings")
+                    .label("同步设置")
+                    .when(self.settings_open, |b| b.secondary())
+                    .when(!self.settings_open, |b| b.ghost())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_open = !this.settings_open;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                if self.confirm_pending {
+                    Button::new("sync").label(sync_label).danger()
+                } else {
+                    Button::new("sync").label(sync_label).primary()
+                }
+                .disabled(!can_sync)
+                .on_click(cx.listener(|this, _, _, cx| this.start_sync(cx))),
+            )
+            .child(
+                Button::new("cancel-sync")
+                    .label("取消")
+                    .ghost()
+                    .disabled(self.busy != Busy::Syncing)
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_sync(cx))),
+            )
+            .child(div().w(px(8.)))
+            .child(
+                Button::new("toggle-theme")
+                    .label(if dark { "浅色" } else { "深色" })
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
             )
     }
 
-    /// 模式/冲突/过滤/哈希/备份选项区（两行）。
-    fn options_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 左侧边栏：当前会话配置 + Argus 风格概况数字 + FreeFileSync 类别开关。
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let left_name =
+            Self::folder_short_name(&self.input_text(&self.left_input, cx), "未选择左侧目录");
+        let right_name =
+            Self::folder_short_name(&self.input_text(&self.right_input, cx), "未选择右侧目录");
+        let total = self.diffs.len();
+        let plan_len = self.plan_len.unwrap_or(0);
+        let selected = self.selected_diff.and_then(|i| self.diffs.get(i));
+
+        div()
+            .w(px(228.))
+            .flex_shrink_0()
+            .min_h_0()
+            .v_flex()
+            .bg(p.surface_strong)
+            .border_r_1()
+            .border_color(p.stroke)
+            // 配置面板（对应原软件 Configuration）
+            .child(
+                div()
+                    .px_3()
+                    .pt_3()
+                    .pb_2()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(p.faint)
+                    .child("配置"),
+            )
+            .child(
+                div()
+                    .mx_2()
+                    .p_2()
+                    .rounded(px(8.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.stroke)
+                    .v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().text_xs().font_semibold().text_color(p.ok).child("✓"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(p.ink)
+                                    .child("当前目录对"),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.accent)
+                                    .child(self.mode.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .truncate()
+                            .child(left_name),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .truncate()
+                            .child(right_name),
+                    )
+                    .child(
+                        div().mt_1().child(
+                            Button::new("reset-preview")
+                                .label("清除预览")
+                                .ghost()
+                                .disabled(self.busy != Busy::Idle || self.compared.is_none())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.diffs.clear();
+                                    this.compared = None;
+                                    this.stale = false;
+                                    this.plan_len = None;
+                                    this.delete_count = 0;
+                                    this.confirm_pending = false;
+                                    this.selected_diff = None;
+                                    this.push_log("已清除比较预览。");
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            )
+            .child(div().mx_3().my_3().h(px(1.)).bg(p.stroke).flex_shrink_0())
+            // 概览面板（Argus 大号数字 + 原软件类别筛选）
+            .child(
+                div()
+                    .px_3()
+                    .pb_1()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(p.faint)
+                    .child("概览"),
+            )
+            .child(
+                div()
+                    .mx_2()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.stroke)
+                    .v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .v_flex()
+                            .child(
+                                div()
+                                    .font_family(Self::mono_family())
+                                    .text_3xl()
+                                    .font_semibold()
+                                    .text_color(if self.compared.is_none() {
+                                        p.faint
+                                    } else {
+                                        p.ink
+                                    })
+                                    .child(total.to_string()),
+                            )
+                            .child(div().text_xs().text_color(p.muted).child("比较条目")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .border_t_1()
+                            .border_color(p.stroke)
+                            .pt_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .v_flex()
+                                    .child(
+                                        div()
+                                            .font_family(Self::mono_family())
+                                            .text_lg()
+                                            .font_semibold()
+                                            .text_color(p.accent)
+                                            .child(plan_len.to_string()),
+                                    )
+                                    .child(div().text_xs().text_color(p.muted).child("计划动作")),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .v_flex()
+                                    .child(
+                                        div()
+                                            .font_family(Self::mono_family())
+                                            .text_lg()
+                                            .font_semibold()
+                                            .text_color(if self.delete_count > 0 {
+                                                p.danger
+                                            } else {
+                                                p.faint
+                                            })
+                                            .child(self.delete_count.to_string()),
+                                    )
+                                    .child(div().text_xs().text_color(p.muted).child("移入备份")),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .pt_3()
+                    .pb_1()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(p.faint)
+                    .child("显示类别"),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .v_flex()
+                    .gap_0()
+                    .children(CATEGORIES.into_iter().map(|cat| {
+                        let count = self.category_count(cat);
+                        let active = self.category_filter == cat;
+                        let id = format!("cat-{cat:?}");
+                        div()
+                            .id(id)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .h(px(28.))
+                            .rounded(px(6.))
+                            .bg(if active { p.selected } else { p.surface_strong })
+                            .border_l_2()
+                            .border_color(if active { p.accent } else { p.stroke })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.category_filter = cat;
+                                this.selected_diff = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(cat.dot(p)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(if active { p.ink } else { p.muted })
+                                    .child(cat.label()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(Self::mono_family())
+                                    .text_xs()
+                                    .text_color(if active { p.accent } else { p.faint })
+                                    .child(count.to_string()),
+                            )
+                    })),
+            )
+            // Argus 详情区：选中行后原位显示该项的大小与时间。
+            .when(selected.is_some(), |this| {
+                let d = selected.unwrap();
+                let (arrow, arrow_color) = direction(self.mode, &d.kind, p);
+                this.child(
+                    div()
+                        .mx_2()
+                        .mb_2()
+                        .p_2()
+                        .rounded(px(8.))
+                        .bg(p.selected)
+                        .border_l_2()
+                        .border_color(p.accent)
+                        .v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(arrow_color)
+                                        .child(arrow),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(p.ink)
+                                        .truncate()
+                                        .child(d.rel_path.display().to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(kind_label(&d.kind)),
+                        )
+                        .child(
+                            div()
+                                .font_family(Self::mono_family())
+                                .text_xs()
+                                .text_color(p.faint)
+                                .child(format!(
+                                    "左 {}  |  右 {}",
+                                    fmt_size(d.left_size),
+                                    fmt_size(d.right_size)
+                                )),
+                        ),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .px_3()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(p.stroke)
+                    .text_xs()
+                    .text_color(p.faint)
+                    .child(self.mode.desc()),
+            )
+    }
+
+    /// 双目录选择行（对标原软件：左路径 | 交换 | 右路径）。
+    fn folder_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
         let busy = self.busy != Busy::Idle;
+        let input = |entity: Entity<InputState>, id: &'static str, side: Side| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .id(id)
+                        .child(Input::new(&entity).w_full().h(px(34.)).disabled(busy)),
+                )
+                .child(
+                    Button::new(match side {
+                        Side::Left => "browse-left",
+                        Side::Right => "browse-right",
+                    })
+                    .label("浏览…")
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, _, cx| this.browse(side, cx))),
+                )
+        };
+
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.stroke)
+            .child(
+                div()
+                    .px_2()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(p.faint)
+                    .child("左"),
+            )
+            .child(input(self.left_input.clone(), "left-path", Side::Left))
+            .child(
+                Button::new("swap-dirs")
+                    .label("⇄")
+                    .secondary()
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.swap_dirs(window, cx))),
+            )
+            .child(input(self.right_input.clone(), "right-path", Side::Right))
+            .child(
+                div()
+                    .px_2()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(p.faint)
+                    .child("右"),
+            )
+    }
+
+    /// 可折叠的同步设置卡片（筛选 / 模式 / 冲突 / 哈希 / 备份）。
+    /// 折叠时保留一行紧凑摘要，展开后展示完整设置，符合 Argus 卡片动效原则。
+    fn settings_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let busy = self.busy != Busy::Idle;
+        let card = div()
+            .flex_shrink_0()
+            .v_flex()
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.stroke)
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .h(px(32.))
+                    .bg(p.surface_strong)
+                    .border_b_1()
+                    .border_color(p.stroke)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(p.ink)
+                            .child("同步设置"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .truncate()
+                            .child(format!(
+                                "{}模式 · 冲突：{} · 排除：{} · {}{}",
+                                self.mode.label(),
+                                self.conflict.label(),
+                                {
+                                    let s = self.input_text(&self.exclude_input, cx);
+                                    if s.is_empty() {
+                                        "无".to_string()
+                                    } else {
+                                        s
+                                    }
+                                },
+                                if self.use_hash {
+                                    "哈希校验"
+                                } else {
+                                    "时间+大小"
+                                },
+                                if self.backup_on {
+                                    " · 删除进备份"
+                                } else {
+                                    " · 不删除"
+                                }
+                            )),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.faint)
+                            .child(if self.settings_open {
+                                "收起 ▲"
+                            } else {
+                                "展开 ▼"
+                            }),
+                    ),
+            );
+
+        if !self.settings_open {
+            return card;
+        }
+
         let mode_radio = |id: &'static str, mode: ModeUi, cx: &mut Context<Self>| {
             Radio::new(id)
                 .label(mode.label())
@@ -1318,102 +2037,108 @@ impl SyncApp {
                 }))
         };
 
-        div()
-            .v_flex()
-            .gap_2()
-            .p_3()
-            .rounded(px(8.))
-            .bg(col_panel())
-            .border_1()
-            .border_color(col_border())
-            // 第一行：模式 + 说明 | 冲突策略
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .flex_wrap()
-                    .child(div().text_sm().font_semibold().child("同步模式"))
-                    .child(mode_radio("mode-twoway", ModeUi::TwoWay, cx))
-                    .child(mode_radio("mode-mirror", ModeUi::Mirror, cx))
-                    .child(mode_radio("mode-update", ModeUi::Update, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(220.))
-                            .text_xs()
-                            .text_color(col_secondary())
-                            .child(self.mode.desc()),
-                    )
-                    .child(div().text_sm().font_semibold().child("冲突策略"))
-                    .child(conflict_radio("conflict-newer", ConflictUi::KeepNewer, cx))
-                    .child(conflict_radio("conflict-skip", ConflictUi::Skip, cx))
-                    .child(conflict_radio("conflict-report", ConflictUi::ReportOnly, cx)),
-            )
-            // 第二行：排除规则 + 哈希开关 + 备份开关与路径
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .flex_wrap()
-                    .child(div().text_sm().font_semibold().child("排除"))
-                    .child(
-                        div().w(px(200.)).child(
-                            Input::new(&self.exclude_input).w_full().h(px(32.)).disabled(busy),
+        card.child(
+            div()
+                .p_3()
+                .v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(div().text_xs().font_semibold().text_color(p.muted).child("模式"))
+                        .child(mode_radio("mode-twoway", ModeUi::TwoWay, cx))
+                        .child(mode_radio("mode-mirror", ModeUi::Mirror, cx))
+                        .child(mode_radio("mode-update", ModeUi::Update, cx))
+                        .child(div().w(px(12.)))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(p.muted)
+                                .child("冲突"),
+                        )
+                        .child(conflict_radio("conflict-newer", ConflictUi::KeepNewer, cx))
+                        .child(conflict_radio("conflict-skip", ConflictUi::Skip, cx))
+                        .child(conflict_radio("conflict-report", ConflictUi::ReportOnly, cx)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(div().text_xs().font_semibold().text_color(p.muted).child("排除"))
+                        .child(
+                            div().w(px(220.)).child(
+                                Input::new(&self.exclude_input)
+                                    .w_full()
+                                    .h(px(30.))
+                                    .disabled(busy),
+                            ),
+                        )
+                        .child(
+                            Switch::new("hash-switch")
+                                .label("哈希校验")
+                                .checked(self.use_hash)
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.use_hash = *checked;
+                                    if this.compared.is_some() {
+                                        this.stale = true;
+                                    }
+                                    this.confirm_pending = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("backup-switch")
+                                .label("删除进备份目录")
+                                .checked(self.backup_on)
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.backup_on = *checked;
+                                    this.confirm_pending = false;
+                                    if !this.backup_on && this.delete_count > 0 {
+                                        this.push_log(
+                                            "提醒：备份已关闭，含删除的同步将被阻止（本界面不提供裸删）。",
+                                        );
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div().flex_1().min_w(px(180.)).child(
+                                Input::new(&self.backup_input)
+                                    .w_full()
+                                    .h(px(30.))
+                                    .disabled(busy || !self.backup_on),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.faint)
+                                .child(format!("容差 {} 秒", TIME_TOLERANCE_SECS)),
                         ),
-                    )
-                    .child(
-                        Switch::new("hash-switch")
-                            .label("哈希校验")
-                            .checked(self.use_hash)
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.use_hash = *checked;
-                                if this.compared.is_some() {
-                                    this.stale = true;
-                                }
-                                this.confirm_pending = false;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Switch::new("backup-switch")
-                            .label("删除进备份目录")
-                            .checked(self.backup_on)
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.backup_on = *checked;
-                                this.confirm_pending = false;
-                                if !this.backup_on && this.delete_count > 0 {
-                                    this.push_log("提醒：备份已关闭，含删除的同步将被阻止（本界面不提供裸删）。");
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().text_sm().child("备份目录"))
-                    .child(
-                        div().flex_1().min_w(px(200.)).child(
-                            Input::new(&self.backup_input)
-                                .w_full()
-                                .h(px(32.))
-                                .disabled(busy || !self.backup_on),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(col_dim())
-                            .child(format!("时间容差 {TIME_TOLERANCE_SECS} 秒")),
-                    ),
-            )
+                ),
+        )
     }
 
-    /// 差异列表：表头 + 限量行（前 MAX_ROWS 行）+ 总数提示。
-    fn diff_panel(&self, _cx: &mut Context<Self>) -> impl IntoElement {
-        let total = self.diffs.len();
-        let shown = total.min(MAX_ROWS);
+    /// 左右对照网格（FreeFileSync 三栏结构 + Argus 选中态与等宽数字）。
+    fn compare_grid(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
         let mode = self.mode;
+        let total = self.diffs.len();
+        let filtered: Vec<(usize, &DiffEntry)> = self
+            .diffs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| self.category_filter.matches(&d.kind))
+            .collect();
+        let shown = filtered.len().min(MAX_ROWS);
 
         let header_cell = |w: f32, text: &'static str| {
             div()
@@ -1421,22 +2146,48 @@ impl SyncApp {
                 .flex_shrink_0()
                 .text_xs()
                 .font_semibold()
-                .text_color(col_secondary())
+                .text_color(p.muted)
+                .truncate()
                 .child(text)
         };
+        let header_flex = |text: &'static str| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .font_semibold()
+                .text_color(p.muted)
+                .truncate()
+                .child(text)
+        };
+        let side_cell = |w: f32, text: String, muted: bool, mono: bool, color: Hsla| {
+            let mut d = div()
+                .w(px(w))
+                .flex_shrink_0()
+                .text_xs()
+                .truncate()
+                .text_color(color);
+            if mono {
+                d = d.font_family(Self::mono_family());
+            }
+            if muted {
+                d = d.text_color(p.faint);
+            }
+            d.child(text)
+        };
 
-        let rows: Vec<_> = self
-            .diffs
+        let rows: Vec<_> = filtered
             .iter()
             .take(MAX_ROWS)
             .enumerate()
-            .map(|(i, d)| {
-                let (arrow, arrow_color) = direction(mode, &d.kind);
+            .map(|(visible_i, &(orig_i, d))| {
+                let (arrow, arrow_color) = direction(mode, &d.kind, p);
                 let conflict = matches!(
                     d.kind,
                     DiffKind::Conflict | DiffKind::TypeMismatch | DiffKind::CaseConflict
                 );
                 let same = matches!(d.kind, DiffKind::Same);
+                let selected = self.selected_diff == Some(orig_i);
                 let rel = {
                     let mut s = d.rel_path.display().to_string();
                     if d.is_dir && !s.ends_with('/') && !s.ends_with('\\') {
@@ -1444,64 +2195,136 @@ impl SyncApp {
                     }
                     s
                 };
-                let cell = |w: f32, text: String| {
-                    div()
-                        .w(px(w))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(if same { col_dim() } else { col_secondary() })
-                        .truncate()
-                        .child(text)
+                let path_color = if same { p.faint } else { p.ink };
+                let num_color = if same { p.faint } else { p.muted };
+                let bg = if selected {
+                    p.selected
+                } else if conflict {
+                    p.danger_tint
+                } else if visible_i % 2 == 1 {
+                    p.row_alt
+                } else {
+                    p.surface
                 };
+
                 div()
+                    .id(("diff-row", orig_i))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px_3()
-                    .h(px(26.))
+                    .h(px(28.))
                     .flex_shrink_0()
-                    .bg(if conflict {
-                        col_row_conflict()
-                    } else if i % 2 == 1 {
-                        col_row_alt()
+                    .bg(bg)
+                    .border_b_1()
+                    .border_color(p.stroke)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_diff = Some(orig_i);
+                        cx.notify();
+                    }))
+                    // Argus 选中行首竖条
+                    .child(div().w(px(3.)).h_full().flex_shrink_0().bg(if selected {
+                        p.accent
                     } else {
-                        col_panel()
-                    })
-                    .child(
-                        div()
-                            .w(px(40.))
-                            .flex_shrink_0()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(arrow_color)
-                            .child(arrow),
-                    )
+                        p.surface
+                    }))
+                    // 左侧栏：路径 / 大小 / 修改时间
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_xs()
-                            .text_color(if same { col_dim() } else { col_text() })
-                            .truncate()
-                            .child(rel),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .pl_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(path_color)
+                                    .truncate()
+                                    .child(if d.left_kind.is_some() {
+                                        rel.clone()
+                                    } else {
+                                        "—".to_string()
+                                    }),
+                            )
+                            .child(side_cell(
+                                80.,
+                                if d.left_size.is_some() {
+                                    fmt_size(d.left_size)
+                                } else {
+                                    "—".into()
+                                },
+                                d.left_size.is_none(),
+                                true,
+                                num_color,
+                            ))
+                            .child(side_cell(
+                                142.,
+                                if d.left_mtime.is_some() {
+                                    fmt_time(d.left_mtime)
+                                } else {
+                                    "—".into()
+                                },
+                                d.left_mtime.is_none(),
+                                true,
+                                num_color,
+                            )),
                     )
-                    .child(cell(96., fmt_size(d.left_size)))
-                    .child(cell(148., fmt_time(d.left_mtime)))
-                    .child(cell(96., fmt_size(d.right_size)))
-                    .child(cell(148., fmt_time(d.right_mtime)))
+                    // 中央方向列（FreeFileSync 动作箭头）
                     .child(
                         div()
-                            .w(px(88.))
+                            .w(px(44.))
                             .flex_shrink_0()
-                            .text_xs()
-                            .text_color(if conflict {
-                                col_danger()
-                            } else if same {
-                                col_dim()
-                            } else {
-                                col_secondary()
-                            })
-                            .child(kind_label(&d.kind)),
+                            .text_sm()
+                            .font_semibold()
+                            .text_align(TextAlign::Center)
+                            .text_color(arrow_color)
+                            .child(arrow),
+                    )
+                    // 右侧栏：路径 / 大小 / 修改时间
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(path_color)
+                                    .truncate()
+                                    .child(if d.right_kind.is_some() {
+                                        rel
+                                    } else {
+                                        "—".to_string()
+                                    }),
+                            )
+                            .child(side_cell(
+                                80.,
+                                if d.right_size.is_some() {
+                                    fmt_size(d.right_size)
+                                } else {
+                                    "—".into()
+                                },
+                                d.right_size.is_none(),
+                                true,
+                                num_color,
+                            ))
+                            .child(side_cell(
+                                142.,
+                                if d.right_mtime.is_some() {
+                                    fmt_time(d.right_mtime)
+                                } else {
+                                    "—".into()
+                                },
+                                d.right_mtime.is_none(),
+                                true,
+                                num_color,
+                            )),
                     )
             })
             .collect();
@@ -1511,37 +2334,55 @@ impl SyncApp {
             .min_h(px(0.))
             .v_flex()
             .rounded(px(8.))
-            .bg(col_panel())
+            .bg(p.surface)
             .border_1()
-            .border_color(col_border())
+            .border_color(p.stroke)
             .overflow_hidden()
+            // 表头：左侧 | 方向 | 右侧
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px_3()
-                    .h(px(30.))
+                    .h(px(32.))
                     .flex_shrink_0()
+                    .bg(p.surface_strong)
                     .border_b_1()
-                    .border_color(col_border())
-                    .child(header_cell(40., "方向"))
+                    .border_color(p.stroke_strong)
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .pl_2()
+                            .child(header_flex("左侧 · 相对路径"))
+                            .child(header_cell(80., "大小"))
+                            .child(header_cell(142., "修改时间")),
+                    )
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .flex_shrink_0()
                             .text_xs()
                             .font_semibold()
-                            .text_color(col_secondary())
-                            .child("相对路径"),
+                            .text_color(p.muted)
+                            .text_align(TextAlign::Center)
+                            .child("方向"),
                     )
-                    .child(header_cell(96., "左大小"))
-                    .child(header_cell(148., "左修改时间"))
-                    .child(header_cell(96., "右大小"))
-                    .child(header_cell(148., "右修改时间"))
-                    .child(header_cell(88., "状态")),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(header_flex("右侧 · 相对路径"))
+                            .child(header_cell(80., "大小"))
+                            .child(header_cell(142., "修改时间")),
+                    ),
             )
-            .when(total == 0, |this| {
+            .when(filtered.is_empty(), |this| {
                 this.child(
                     div()
                         .flex_1()
@@ -1549,15 +2390,19 @@ impl SyncApp {
                         .items_center()
                         .justify_center()
                         .text_sm()
-                        .text_color(col_dim())
-                        .child(if self.compared.is_none() {
-                            "选择左右目录后点「比较」，差异将显示在这里"
+                        .text_color(p.faint)
+                        .child(if total == 0 {
+                            if self.compared.is_none() {
+                                "选择左右目录后点「比较」，结果将按左右两栏对照显示"
+                            } else {
+                                "两侧目录完全一致"
+                            }
                         } else {
-                            "没有差异，两侧已一致"
+                            "当前类别没有条目，可在左侧「显示类别」切换"
                         }),
                 )
             })
-            .when(total > 0, |this| {
+            .when(!filtered.is_empty(), |this| {
                 this.child(
                     div()
                         .id("diff-scroll")
@@ -1569,33 +2414,72 @@ impl SyncApp {
                         .children(rows),
                 )
             })
+            // 底部统计行（对应原软件 Statistics）
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
                     .px_3()
-                    .py_1()
+                    .h(px(26.))
                     .flex_shrink_0()
+                    .bg(p.surface_strong)
                     .border_t_1()
-                    .border_color(col_border())
+                    .border_color(p.stroke)
                     .text_xs()
-                    .text_color(col_dim())
-                    .child(if total > shown {
-                        format!("共 {total} 项，仅显示前 {shown} 行（同步仍按全部差异执行）")
-                    } else {
-                        format!("共 {total} 项")
-                    }),
+                    .text_color(p.faint)
+                    .child(format!(
+                        "当前类别 {shown} 项 / 共 {total} 项{}",
+                        if filtered.len() > shown {
+                            format!("（仅渲染前 {shown} 行，同步按全部差异执行）")
+                        } else {
+                            String::new()
+                        }
+                    )),
             )
     }
 
-    /// 日志区：滚动文本，失败逐项显示；可清空。
-    fn log_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 底部日志面板：失败逐项显示，可折叠与清空。
+    fn log_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let collapsed = div()
+            .id("log-collapsed")
+            .h(px(30.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.stroke)
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(p.muted)
+                    .child(format!("日志（{}）", self.log.len())),
+            )
+            .child(div().flex_1())
+            .child(div().text_xs().text_color(p.faint).child("展开 ▴"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.log_open = !this.log_open;
+                cx.notify();
+            }));
+
+        if !self.log_open {
+            return collapsed.into_any_element();
+        }
+
         div()
-            .h(px(132.))
+            .h(px(112.))
             .flex_shrink_0()
             .v_flex()
             .rounded(px(8.))
-            .bg(col_panel())
+            .bg(p.surface)
             .border_1()
-            .border_color(col_border())
+            .border_color(p.stroke)
             .overflow_hidden()
             .child(
                 div()
@@ -1604,14 +2488,15 @@ impl SyncApp {
                     .px_3()
                     .h(px(28.))
                     .flex_shrink_0()
+                    .bg(p.surface_strong)
                     .border_b_1()
-                    .border_color(col_border())
+                    .border_color(p.stroke)
                     .child(
                         div()
                             .text_xs()
                             .font_semibold()
-                            .text_color(col_secondary())
-                            .child("日志"),
+                            .text_color(p.muted)
+                            .child(format!("日志（{}）", self.log.len())),
                     )
                     .child(div().flex_1())
                     .child(
@@ -1620,6 +2505,18 @@ impl SyncApp {
                             .ghost()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.log.clear();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("log-collapse")
+                            .pl_2()
+                            .text_xs()
+                            .text_color(p.faint)
+                            .child("收起 ▾")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.log_open = !this.log_open;
                                 cx.notify();
                             })),
                     ),
@@ -1634,14 +2531,56 @@ impl SyncApp {
                     .v_flex()
                     .px_3()
                     .py_1()
+                    .font_family(Self::mono_family())
                     .children(self.log.iter().map(|line| {
-                        let color = if line.starts_with("失败") || line.starts_with("⚠") {
-                            col_danger()
+                        let color = if line.starts_with("失败")
+                            || line.starts_with("⚠")
+                            || line.starts_with("已阻止")
+                        {
+                            p.danger
                         } else {
-                            col_secondary()
+                            p.muted
                         };
                         div().text_xs().text_color(color).child(line.clone())
                     })),
+            )
+            .into_any_element()
+    }
+
+    /// 底部状态栏：当前状态与键盘快捷键提示。
+    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let status_color = if self.busy == Busy::Syncing {
+            p.accent
+        } else if self.stale {
+            p.warn
+        } else {
+            p.muted
+        };
+        div()
+            .h(px(26.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .bg(p.surface_strong)
+            .border_t_1()
+            .border_color(p.stroke)
+            .text_xs()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(status_color)
+                    .child(self.status_text()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(p.faint)
+                    .child("F5 比较 · F6 同步 · Ctrl+F 筛选 · Ctrl+D 主题 · Ctrl+Shift+S 交换"),
             )
     }
 }
@@ -1658,174 +2597,126 @@ impl Render for SyncApp {
                 .update(cx, |s, cx| s.set_value(text, window, cx));
         }
 
-        let busy = self.busy != Busy::Idle;
-        let syncing = self.busy == Busy::Syncing;
-        let can_sync =
-            !busy && self.compared.is_some() && !self.stale && self.plan_len.unwrap_or(0) > 0;
+        let p = palette(cx);
         let pct = if self.progress_total > 0 {
             (self.progress_done as f32 / self.progress_total as f32 * 100.0).clamp(0.0, 100.0)
         } else {
             0.0
         };
-        let sync_label = if self.confirm_pending {
-            format!("确认同步（将删除 {} 项）", self.delete_count)
-        } else {
-            "同步".to_string()
-        };
+        let show_progress = self.busy != Busy::Idle || self.progress_total > 0;
 
         div()
             .size_full()
             .v_flex()
-            .gap_3()
-            .p_4()
-            .bg(col_bg())
-            .text_color(col_text())
+            .bg(p.bg)
+            .text_color(p.ink)
             .font_family(".SystemUIFont")
-            // 标题行：名称 + 独立实现注记 + 状态
+            .on_action(cx.listener(Self::on_compare_hotkey))
+            .on_action(cx.listener(Self::on_sync_hotkey))
+            .on_action(cx.listener(Self::on_toggle_theme))
+            .on_action(cx.listener(Self::on_focus_filter))
+            .on_action(cx.listener(Self::on_swap_hotkey))
+            .child(self.toolbar(cx))
             .child(
                 div()
+                    .flex_1()
+                    .min_h_0()
                     .flex()
-                    .items_center()
-                    .gap_3()
-                    .flex_shrink_0()
-                    .child(div().text_xl().font_bold().child("ffs-rs"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(col_dim())
-                            .child("独立实现，与 FreeFileSync 官方无关"),
-                    )
-                    .child(div().flex_1())
-                    .child(div().text_sm().text_color(col_secondary()).child(self.status_text())),
-            )
-            // 左右目录 + 交换
-            .child(
-                div()
-                    .v_flex()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .p_3()
-                    .rounded(px(8.))
-                    .bg(col_panel())
-                    .border_1()
-                    .border_color(col_border())
-                    .child(self.path_row("左侧目录", self.left_input.clone(), Side::Left, "browse-left", cx))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().w(px(64.)).flex_shrink_0())
-                            .child(
-                                Button::new("swap-dirs")
-                                    .label("⇅ 交换左右")
-                                    .ghost()
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.swap_dirs(window, cx)
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(col_dim())
-                                    .child("镜像/更新以左侧为准；双向两侧互补"),
-                            ),
-                    )
-                    .child(self.path_row("右侧目录", self.right_input.clone(), Side::Right, "browse-right", cx)),
-            )
-            .child(self.options_panel(cx))
-            // 二次确认横幅（仅含删除且已点过一次同步时出现）
-            .when(self.confirm_pending, |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .flex_shrink_0()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.))
-                        .bg(col_banner())
-                        .border_1()
-                        .border_color(col_danger())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .text_color(col_danger())
-                                .child(format!(
-                                    "⚠ {}模式将删除/移入备份 {} 项。确认无误后再次点击「确认同步」执行，或点取消确认。",
-                                    self.mode.label(),
-                                    self.delete_count
-                                )),
-                        )
-                        .child(
-                            Button::new("cancel-confirm")
-                                .label("取消确认")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm_pending = false;
-                                    this.push_log("已取消删除确认，未执行同步。");
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            // 操作行：比较 / 同步 / 取消 + 进度条 + 当前文件
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .flex_shrink_0()
-                    .child(
-                        Button::new("compare")
-                            .label(if self.busy == Busy::Comparing { "比较中…" } else { "比较" })
-                            .primary()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.start_compare(cx))),
-                    )
-                    .child(
-                        if self.confirm_pending {
-                            Button::new("sync").label(sync_label).danger()
-                        } else {
-                            Button::new("sync").label(sync_label).primary()
-                        }
-                        .disabled(!can_sync)
-                        .on_click(cx.listener(|this, _, _, cx| this.start_sync(cx))),
-                    )
-                    .child(
-                        Button::new("cancel-sync")
-                            .label("取消")
-                            .disabled(!syncing)
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_sync(cx))),
-                    )
+                    .child(self.sidebar(cx))
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(120.))
-                            .child(Progress::new("sync-progress").value(pct).w_full()),
-                    )
-                    .child(
-                        div()
-                            .w(px(320.))
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(col_secondary())
-                            .truncate()
-                            .child(if self.progress_total > 0 {
-                                format!(
-                                    "{}/{}  {}",
-                                    self.progress_done, self.progress_total, self.progress_text
+                            .min_w_0()
+                            .min_h_0()
+                            .v_flex()
+                            .gap_2()
+                            .p_3()
+                            .child(self.folder_row(cx))
+                            .child(self.settings_card(cx))
+                            // 二次确认横幅（仅含删除且已点过一次同步时出现）
+                            .when(self.confirm_pending, |this| {
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .flex_shrink_0()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(px(8.))
+                                        .bg(p.danger_tint)
+                                        .border_1()
+                                        .border_color(p.danger)
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(p.danger)
+                                                .child(format!(
+                                                    "⚠ {}模式将删除/移入备份 {} 项。确认无误后再次点击「确认同步」执行。",
+                                                    self.mode.label(),
+                                                    self.delete_count
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("cancel-confirm")
+                                                .label("取消确认")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_pending = false;
+                                                    this.push_log("已取消删除确认，未执行同步。");
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 )
-                            } else {
-                                self.progress_text.clone()
-                            }),
+                            })
+                            .child(self.compare_grid(cx))
+                            .when(show_progress, |this| {
+                                this.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .px_3()
+                                        .h(px(28.))
+                                        .rounded(px(8.))
+                                        .bg(p.surface)
+                                        .border_1()
+                                        .border_color(p.stroke)
+                                        .child(
+                                            div()
+                                                .w(px(220.))
+                                                .flex_shrink_0()
+                                                .child(
+                                                    Progress::new("sync-progress")
+                                                        .value(pct)
+                                                        .w_full(),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(Self::mono_family())
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .truncate()
+                                                .child(if self.progress_total > 0 {
+                                                    format!(
+                                                        "{}/{}  {}",
+                                                        self.progress_done,
+                                                        self.progress_total,
+                                                        self.progress_text
+                                                    )
+                                                } else {
+                                                    self.progress_text.clone()
+                                                }),
+                                        ),
+                                )
+                            })
+                            .child(self.log_panel(cx)),
                     ),
             )
-            .child(self.diff_panel(cx))
-            .child(self.log_panel(cx))
+            .child(self.status_bar(cx))
             .into_any_element()
     }
 }
@@ -1834,7 +2725,7 @@ impl Render for SyncApp {
 mod tests {
     use super::{
         count_deletes, default_backup_path, demo_diffs, fmt_size, parse_patterns,
-        parse_screenshot_args,
+        parse_screenshot_args, CategoryFilter, CATEGORIES,
     };
     use crate::engine::{plan, ConflictPolicy, SyncMode};
     use std::path::{Path, PathBuf};
@@ -1884,6 +2775,36 @@ mod tests {
             vec!["*.tmp", "node_modules/", "*.log"]
         );
         assert!(parse_patterns("  ").is_empty());
+    }
+
+    #[test]
+    fn category_filter_partitions_diffs() {
+        let diffs = demo_diffs();
+        let specific = &CATEGORIES[1..];
+        // 每个条目恰好落入一个具体类别，便于侧栏计数与筛选保持一致。
+        let covered: usize = diffs
+            .iter()
+            .filter(|d| specific.iter().filter(|c| c.matches(&d.kind)).count() == 1)
+            .count();
+        assert_eq!(covered, diffs.len());
+        assert!(CategoryFilter::All.matches(&diffs[0].kind));
+        assert_eq!(
+            specific
+                .iter()
+                .map(|c| diffs.iter().filter(|d| c.matches(&d.kind)).count())
+                .sum::<usize>(),
+            diffs.len()
+        );
+    }
+
+    #[test]
+    fn argus_palette_tints_are_opaque_and_distinct() {
+        for p in [super::Palette::light(), super::Palette::dark()] {
+            assert!((p.selected.a - 1.0).abs() < 0.001);
+            assert!((p.danger_tint.a - 1.0).abs() < 0.001);
+            assert_ne!(p.selected, p.surface);
+            assert_ne!(p.danger_tint, p.surface);
+        }
     }
 
     #[test]
