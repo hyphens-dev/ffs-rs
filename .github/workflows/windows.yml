@@ -1,0 +1,109 @@
+name: Windows CI
+
+# README 中承诺的 Windows 流水线：构建 + 测试 + 自动截图。
+# screenshots/** 的自动回传提交带 [skip ci]，并在此处忽略路径，避免循环触发。
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'screenshots/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build-and-test:
+    name: 构建与测试 (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt, clippy
+
+      - name: 缓存依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+
+      - name: 格式检查
+        run: cargo fmt --all -- --check
+
+      - name: Clippy 静态检查
+        run: cargo clippy --locked --all-targets
+
+      - name: 单元测试与集成测试
+        run: cargo test --locked
+
+      - name: Release 构建（opt-level=1，见 Cargo.toml）
+        run: cargo build --locked --release
+
+      - name: 上传 Windows 可执行文件
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffs-rs-windows-x86_64
+          path: target/release/ffs-rs.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  screenshot:
+    name: 自动截图 (Windows)
+    needs: build-and-test
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: 缓存依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+
+      - name: 构建调试版（--screenshots 离屏渲染）
+        run: cargo build --locked
+
+      - name: 生成界面截图
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          ./target/debug/ffs-rs.exe --screenshots screenshots
+          $path = 'screenshots/main.png'
+          if (-not (Test-Path $path)) { throw "未生成 $path" }
+          $size = (Get-Item $path).Length
+          if ($size -lt 1024) { throw "截图文件异常: $size bytes" }
+          Write-Host "截图生成成功: $size bytes"
+
+      - name: 上传截图产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshot-windows
+          path: screenshots/main.png
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 回传截图到仓库
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: 'chore(ci): update Windows screenshot [skip ci]'
+          file_pattern: screenshots/main.png

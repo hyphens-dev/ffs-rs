@@ -1,0 +1,63 @@
+name: Linux CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'screenshots/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  linux:
+    name: 构建与测试 (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 GPUI 链接依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-x11-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxcb-xkb-dev \
+            libvulkan-dev \
+            pkg-config
+
+      - name: 安装 Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: 缓存依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux
+
+      - name: 单元测试与集成测试
+        run: cargo test --locked
+
+      - name: Release 构建
+        run: cargo build --locked --release
+
+      - name: 上传 Linux 可执行文件
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffs-rs-linux-x86_64
+          path: target/release/ffs-rs
+          if-no-files-found: error
+          retention-days: 14
