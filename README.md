@@ -49,7 +49,7 @@ cargo build --release   # opt-level=1，见 Cargo.toml 说明
 
 内嵌兜底字体以 base64 形式存于 `assets/*.b64`，`build.rs` 会在构建时自动解码到 `OUT_DIR`，无需手动生成 `.ttf`。
 
-Linux 构建需要 GPUI 的图形链接库：`libxkbcommon-x11-dev libxkbcommon-dev libwayland-dev libx11-xcb-dev libxcb-xkb-dev libvulkan-dev`。
+Linux 构建需要 GPUI 的图形与字体链接库：`libxkbcommon-x11-dev libxkbcommon-dev libwayland-dev libx11-xcb-dev libxcb-xkb-dev libvulkan-dev libfontconfig1-dev libfreetype-dev pkg-config`。
 
 ## CI / 发布工作流
 

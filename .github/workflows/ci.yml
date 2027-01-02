@@ -38,6 +38,8 @@ jobs:
             libx11-xcb-dev \
             libxcb-xkb-dev \
             libvulkan-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
             pkg-config
 
       - name: 安装 Rust nightly
