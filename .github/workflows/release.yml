@@ -40,7 +40,8 @@ jobs:
           $name = "ffs-rs-${{ github.ref_name }}-windows-x86_64"
           $dir = "dist/$name"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Copy-Item target/release/ffs-rs.exe, README.md, DESIGN.md -Destination $dir
+          Copy-Item target/release/ffs-rs.exe, README.md, DESIGN.md, CHANGELOG.md, LICENSE -Destination $dir
+          Copy-Item -Recurse docs -Destination $dir
           Compress-Archive -Path "$dir/*" -DestinationPath "dist/$name.zip"
 
       - uses: actions/upload-artifact@v4
@@ -83,7 +84,8 @@ jobs:
         run: |
           name="ffs-rs-${{ github.ref_name }}-linux-x86_64"
           mkdir -p "dist/$name"
-          cp target/release/ffs-rs README.md DESIGN.md "dist/$name/"
+          cp target/release/ffs-rs README.md DESIGN.md CHANGELOG.md LICENSE "dist/$name/"
+          cp -r docs "dist/$name/"
           tar -czf "dist/$name.tar.gz" -C dist "$name"
 
       - uses: actions/upload-artifact@v4

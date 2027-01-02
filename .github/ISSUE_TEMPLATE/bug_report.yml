@@ -1,0 +1,52 @@
+name: 缺陷报告
+description: 报告崩溃、比较/同步错误或界面异常
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先确认已有同类 Issue；请勿上传真实敏感文件，用最小复现目录描述即可。
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: Release 版本号或提交 SHA
+      placeholder: "v0.1.0 / 9434c7e"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统
+      options:
+        - Windows
+        - Linux
+        - macOS
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 目录结构、同步模式、过滤规则、操作步骤
+      placeholder: |
+        1. 左目录 A，右目录 B
+        2. 模式：镜像，排除：*.tmp
+        3. 比较 → 同步
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为与日志
+      description: 可粘贴界面日志或 %TEMP%/ffs-rs-crash.log 中的相关片段
+    validations:
+      required: true

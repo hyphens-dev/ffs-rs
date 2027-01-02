@@ -11,7 +11,8 @@
 //! smol Timer 每 100ms 轮询 channel，界面不冻结；取消用 Arc<AtomicBool>。
 //!
 //! 引擎 API 已与 src/engine.rs 核对：
-//! - `CompareOptions` 四字段 pub，include 传空 Vec 表示不限制包含范围。
+//! - `CompareOptions` 四字段 pub；界面开放 include/exclude 两套通配规则，
+//!   include 为空表示不限制包含范围。
 //! - `DiffEntry` 除相对路径/分类/两侧大小与时间/is_dir 外，还有
 //!   left_kind/right_kind/note；`DiffKind` 另有 CaseConflict（大小写冲突）。
 //! - `plan` 是纯函数，可在 UI 线程调用多次（预览统计动作数与删除数，
@@ -22,8 +23,10 @@
 //!   关闭时不提供裸删，含删除的同步会被拒绝并说明原因。
 //! - 界面内部用自己的枚举镜像 SyncMode/ConflictPolicy，转换时按值传入。
 
+mod config;
 mod engine;
 
+use config::{AppConfig, ThemePref};
 use engine::{
     plan, Action, CompareOptions, ConflictPolicy, DeletePolicy, DiffEntry, DiffKind, EntryKind,
     PlannedAction, SyncMode, SyncReport,
@@ -200,7 +203,7 @@ fn apply_argus_tokens(cx: &mut App) {
 
 // ---------- 界面内部枚举（镜像引擎枚举，避免要求引擎实现 Clone/Copy） ----------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModeUi {
     TwoWay,
     Mirror,
@@ -231,9 +234,23 @@ impl ModeUi {
             ModeUi::Update => "更新：只把左侧新增/较新的文件复制到右侧，不删除、不回写左侧。",
         }
     }
+    fn to_config(self) -> &'static str {
+        match self {
+            ModeUi::TwoWay => "twoway",
+            ModeUi::Mirror => "mirror",
+            ModeUi::Update => "update",
+        }
+    }
+    fn from_config(s: &str) -> Self {
+        match s {
+            "mirror" => Self::Mirror,
+            "update" => Self::Update,
+            _ => Self::TwoWay,
+        }
+    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConflictUi {
     KeepNewer,
     Skip,
@@ -253,6 +270,20 @@ impl ConflictUi {
             ConflictUi::KeepNewer => "保留较新",
             ConflictUi::Skip => "跳过",
             ConflictUi::ReportOnly => "仅报告",
+        }
+    }
+    fn to_config(self) -> &'static str {
+        match self {
+            ConflictUi::KeepNewer => "keepnewer",
+            ConflictUi::Skip => "skip",
+            ConflictUi::ReportOnly => "reportonly",
+        }
+    }
+    fn from_config(s: &str) -> Self {
+        match s {
+            "skip" => Self::Skip,
+            "reportonly" => Self::ReportOnly,
+            _ => Self::KeepNewer,
         }
     }
 }
@@ -349,12 +380,110 @@ fn pick_folder_native(side: Side, current: &str) -> Option<PathBuf> {
     None
 }
 
+/// 命令行退出时的输出与状态码。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliExit {
+    text: String,
+    code: i32,
+}
+
+fn help_text() -> String {
+    format!(
+        "ffs-rs {} — 文件夹比较与同步工具（独立实现）\n\n\
+         用法:\n  \
+           ffs-rs [选项]\n\n\
+         选项:\n  \
+           -h, --help               显示帮助\n  \
+           -V, --version            显示版本号\n  \
+           --screenshots <目录>     CI 专用离屏演示截图模式（仅 Windows 支持）\n\n\
+         不带参数启动图形界面；上次使用的目录与设置会自动保存并在下次启动恢复。",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// 解析命令行参数。正常启动返回 `Ok(截图目录)`；帮助/版本/非法参数返回 `Err(输出与状态码)`。
+fn parse_cli<I: Iterator<Item = String>>(mut args: I) -> Result<Option<PathBuf>, CliExit> {
+    let Some(arg) = args.next() else {
+        return Ok(None);
+    };
+    match arg.as_str() {
+        "-h" | "--help" => Err(CliExit {
+            text: help_text(),
+            code: 0,
+        }),
+        "-V" | "--version" => Err(CliExit {
+            text: format!("ffs-rs {}", env!("CARGO_PKG_VERSION")),
+            code: 0,
+        }),
+        "--screenshots" | "--screenshot" => {
+            let Some(dir) = args.next() else {
+                return Err(CliExit {
+                    text: format!("{arg} 需要目录参数\n\n{}", help_text()),
+                    code: 2,
+                });
+            };
+            if dir.is_empty() {
+                return Err(CliExit {
+                    text: format!("{arg} 的目录参数不能为空"),
+                    code: 2,
+                });
+            }
+            Ok(Some(PathBuf::from(dir)))
+        }
+        _ => {
+            if let Some(rest) = arg
+                .strip_prefix("--screenshots=")
+                .or_else(|| arg.strip_prefix("--screenshot="))
+            {
+                if rest.is_empty() {
+                    return Err(CliExit {
+                        text: "截图目录参数不能为空".into(),
+                        code: 2,
+                    });
+                }
+                return Ok(Some(PathBuf::from(rest)));
+            }
+            Err(CliExit {
+                text: format!("未知参数: {arg}\n\n{}", help_text()),
+                code: 2,
+            })
+        }
+    }
+}
+
+/// 读取启动配置；截图模式始终使用默认配置，避免受用户本地设置影响。
+fn startup_config(screenshot_mode: bool) -> (AppConfig, Option<String>) {
+    if screenshot_mode {
+        return (AppConfig::default(), None);
+    }
+    match config::load() {
+        Ok(Some(cfg)) => (cfg, None),
+        Ok(None) => (AppConfig::default(), None),
+        Err(e) => (AppConfig::default(), Some(e)),
+    }
+}
+
 fn main() {
     install_crash_handler();
-    let screenshot_dir = parse_screenshot_args(std::env::args().skip(1));
+    let screenshot_dir = match parse_cli(std::env::args().skip(1)) {
+        Ok(dir) => dir,
+        Err(exit) => {
+            if exit.code == 0 {
+                println!("{}", exit.text);
+            } else {
+                eprintln!("{}", exit.text);
+            }
+            std::process::exit(exit.code);
+        }
+    };
     if let Some(dir) = &screenshot_dir {
         let _ = std::fs::create_dir_all(dir);
     }
+    let (cfg, config_warning) = startup_config(screenshot_dir.is_some());
+    let start_theme = match cfg.theme {
+        ThemePref::Dark => ThemeMode::Dark,
+        ThemePref::Light => ThemeMode::Light,
+    };
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -372,7 +501,7 @@ fn main() {
                     "/DejaVuSans-Bold.ttf"
                 )) as &'static [u8]),
             ]);
-            Theme::change(ThemeMode::Light, None, cx);
+            Theme::change(start_theme, None, cx);
             apply_argus_tokens(cx);
             cx.bind_keys([
                 KeyBinding::new("alt-f4", QuitApp, None),
@@ -389,28 +518,24 @@ fn main() {
                 window_min_size: Some(size(px(960.), px(640.))),
                 ..TitleBar::window_options()
             };
+            let cfg = cfg.clone();
+            let config_warning = config_warning.clone();
             if let Err(e) = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("ffs-rs");
-                cx.new(|cx| SyncApp::new(window, cx, screenshot_dir.clone()))
+                cx.new(|cx| {
+                    SyncApp::new(
+                        window,
+                        cx,
+                        screenshot_dir.clone(),
+                        cfg.clone(),
+                        config_warning.clone(),
+                    )
+                })
             }) {
                 eprintln!("打开主窗口失败: {e:#}");
                 show_native_error_dialog("ffs-rs 启动失败", &format!("打开主窗口失败: {e:#}"));
             }
         });
-}
-
-/// 解析 `--screenshots <dir>`（也支持 `--screenshots=<dir>`），CI 截图模式用。
-fn parse_screenshot_args<I: Iterator<Item = String>>(args: I) -> Option<PathBuf> {
-    let mut it = args;
-    while let Some(arg) = it.next() {
-        if arg == "--screenshots" || arg == "--screenshot" {
-            return it.next().map(PathBuf::from);
-        }
-        if let Some(rest) = arg.strip_prefix("--screenshots=") {
-            return Some(PathBuf::from(rest));
-        }
-    }
-    None
 }
 
 /// 崩溃日志路径（系统临时目录，Windows/Linux 通用）。
@@ -836,8 +961,11 @@ fn demo_diffs() -> Vec<DiffEntry> {
 struct SyncApp {
     left_input: Entity<InputState>,
     right_input: Entity<InputState>,
+    include_input: Entity<InputState>,
     exclude_input: Entity<InputState>,
     backup_input: Entity<InputState>,
+    /// CI 演示截图模式：不读写用户会话配置。
+    screenshot_mode: bool,
     mode: ModeUi,
     conflict: ConflictUi,
     use_hash: bool,
@@ -882,43 +1010,80 @@ struct SyncApp {
 }
 
 impl SyncApp {
-    fn new(window: &mut Window, cx: &mut Context<Self>, screenshot_dir: Option<PathBuf>) -> Self {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        screenshot_dir: Option<PathBuf>,
+        cfg: AppConfig,
+        config_warning: Option<String>,
+    ) -> Self {
         let screenshot_mode = screenshot_dir.is_some();
         let left_input = cx.new(|cx| {
             let s = InputState::new(window, cx).placeholder("左侧目录路径，如 D:\\资料");
-            if screenshot_mode {
-                s.default_value("D:\\演示\\左侧目录")
+            let value = if screenshot_mode {
+                "D:\\演示\\左侧目录"
             } else {
+                &cfg.left
+            };
+            if value.is_empty() {
                 s
+            } else {
+                s.default_value(value)
             }
         });
         let right_input = cx.new(|cx| {
             let s = InputState::new(window, cx).placeholder("右侧目录路径，如 E:\\备份\\资料");
-            if screenshot_mode {
-                s.default_value("E:\\演示\\右侧目录")
+            let value = if screenshot_mode {
+                "E:\\演示\\右侧目录"
             } else {
+                &cfg.right
+            };
+            if value.is_empty() {
                 s
+            } else {
+                s.default_value(value)
+            }
+        });
+        let include_input = cx.new(|cx| {
+            let s = InputState::new(window, cx).placeholder("包含规则，留空 = 全部，如 *.rs");
+            if cfg.include.is_empty() {
+                s
+            } else {
+                s.default_value(cfg.include.clone())
             }
         });
         let exclude_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("排除规则，逗号分隔")
-                .default_value("*.tmp")
+                .default_value(if screenshot_mode {
+                    "*.tmp"
+                } else {
+                    &cfg.exclude
+                })
         });
-        let backup_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("留空 = 右目录旁的 .ffs-backup"));
+        let backup_input = cx.new(|cx| {
+            let s = InputState::new(window, cx).placeholder("留空 = 右目录旁的 .ffs-backup");
+            if cfg.backup_dir.is_empty() {
+                s
+            } else {
+                s.default_value(cfg.backup_dir.clone())
+            }
+        });
 
-        // 路径/排除规则一改，旧差异立即过期；备份路径只影响删除去向，
+        // 路径/包含/排除规则一改，旧差异立即过期；备份路径只影响删除去向，
         // 不使差异过期，但要清掉二次确认（删除去向变了必须重新确认）。
         let mut subscriptions = Vec::new();
-        for state in [&left_input, &right_input, &exclude_input] {
+        for state in [&left_input, &right_input, &include_input, &exclude_input] {
             subscriptions.push(cx.subscribe_in(
                 state,
                 window,
                 |this, _, ev: &InputEvent, _, cx| {
-                    if matches!(ev, InputEvent::Change) && this.compared.is_some() {
-                        this.stale = true;
-                        this.confirm_pending = false;
+                    if matches!(ev, InputEvent::Change) {
+                        if this.compared.is_some() {
+                            this.stale = true;
+                            this.confirm_pending = false;
+                        }
+                        this.save_config(cx);
                         cx.notify();
                     }
                 },
@@ -930,6 +1095,7 @@ impl SyncApp {
             |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.confirm_pending = false;
+                    this.save_config(cx);
                     cx.notify();
                 }
             },
@@ -978,17 +1144,23 @@ impl SyncApp {
         let mut app = Self {
             left_input,
             right_input,
+            include_input,
             exclude_input,
             backup_input,
+            screenshot_mode,
             // 截图用镜像模式，能同时展示删除方向与确认口径；正常启动默认双向（最安全）。
             mode: if screenshot_mode {
                 ModeUi::Mirror
             } else {
-                ModeUi::TwoWay
+                ModeUi::from_config(&cfg.mode)
             },
-            conflict: ConflictUi::KeepNewer,
-            use_hash: false,
-            backup_on: true,
+            conflict: if screenshot_mode {
+                ConflictUi::KeepNewer
+            } else {
+                ConflictUi::from_config(&cfg.conflict)
+            },
+            use_hash: !screenshot_mode && cfg.use_hash,
+            backup_on: screenshot_mode || cfg.backup_on,
             diffs: if screenshot_mode {
                 demo_diffs()
             } else {
@@ -1018,8 +1190,8 @@ impl SyncApp {
             diff_scroll: ScrollHandle::new(),
             category_filter: CategoryFilter::All,
             selected_diff: None,
-            settings_open: false,
-            log_open: true,
+            settings_open: !screenshot_mode && cfg.settings_open,
+            log_open: screenshot_mode || cfg.log_open,
             pending_left: None,
             pending_right: None,
             _subscriptions: subscriptions,
@@ -1029,9 +1201,44 @@ impl SyncApp {
             app.push_log("演示数据：已填充差异列表（截图模式，不读取真实目录）");
             app.push_log("比较完成：共 12 项，计划动作见上方统计");
         } else {
+            if let Some(warning) = config_warning {
+                app.push_log(format!("配置读取异常：{warning}"));
+            } else if !cfg.left.is_empty() || !cfg.right.is_empty() {
+                app.push_log("已恢复上次会话配置（目录与同步设置自动保存）。");
+            }
             app.push_log("就绪：选择左右目录后点「比较」，预览差异再同步。");
         }
         app
+    }
+
+    // ----- 会话配置 -----
+
+    /// 收集当前界面设置并异步落盘；失败只记日志，不影响同步流程。
+    fn save_config(&mut self, cx: &App) {
+        if self.screenshot_mode {
+            return;
+        }
+        let cfg = AppConfig {
+            left: self.input_text(&self.left_input, cx),
+            right: self.input_text(&self.right_input, cx),
+            mode: self.mode.to_config().into(),
+            conflict: self.conflict.to_config().into(),
+            use_hash: self.use_hash,
+            backup_on: self.backup_on,
+            backup_dir: self.input_text(&self.backup_input, cx),
+            include: self.input_text(&self.include_input, cx),
+            exclude: self.input_text(&self.exclude_input, cx),
+            theme: if cx.theme().mode == ThemeMode::Dark {
+                ThemePref::Dark
+            } else {
+                ThemePref::Light
+            },
+            log_open: self.log_open,
+            settings_open: self.settings_open,
+        };
+        if let Err(e) = config::save(&cfg) {
+            self.push_log(format!("保存会话配置失败: {e}"));
+        }
     }
 
     // ----- 日志与统计 -----
@@ -1247,6 +1454,7 @@ impl SyncApp {
             self.stale = true;
         }
         self.confirm_pending = false;
+        self.save_config(cx);
         cx.notify();
     }
 
@@ -1257,6 +1465,7 @@ impl SyncApp {
         self.mode = mode;
         self.confirm_pending = false;
         self.refresh_plan_stats();
+        self.save_config(cx);
         cx.notify();
     }
 
@@ -1267,6 +1476,7 @@ impl SyncApp {
         self.conflict = conflict;
         self.confirm_pending = false;
         self.refresh_plan_stats();
+        self.save_config(cx);
         cx.notify();
     }
 
@@ -1284,8 +1494,7 @@ impl SyncApp {
         }
         let options = CompareOptions {
             use_hash: self.use_hash,
-            // 界面只提供排除规则；include 空表示不限制（引擎口径假设，见文件头）。
-            include: Vec::new(),
+            include: parse_patterns(&self.input_text(&self.include_input, cx)),
             exclude: parse_patterns(&self.input_text(&self.exclude_input, cx)),
             time_tolerance_secs: TIME_TOLERANCE_SECS,
         };
@@ -1431,6 +1640,7 @@ impl SyncApp {
         };
         Theme::change(next, None, cx);
         apply_argus_tokens(cx);
+        self.save_config(cx);
         cx.notify();
     }
 
@@ -1442,6 +1652,7 @@ impl SyncApp {
         self.settings_open = true;
         let focus = self.exclude_input.read(cx).focus_handle(cx);
         focus.focus(window, cx);
+        self.save_config(cx);
         cx.notify();
     }
 
@@ -1561,8 +1772,13 @@ impl SyncApp {
                     .label("筛选")
                     .when(self.settings_open, |b| b.secondary())
                     .when(!self.settings_open, |b| b.ghost())
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.settings_open = !this.settings_open;
+                        if this.settings_open {
+                            let focus = this.exclude_input.read(cx).focus_handle(cx);
+                            focus.focus(window, cx);
+                        }
+                        this.save_config(cx);
                         cx.notify();
                     })),
             )
@@ -1573,6 +1789,7 @@ impl SyncApp {
                     .when(!self.settings_open, |b| b.ghost())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.settings_open = !this.settings_open;
+                        this.save_config(cx);
                         cx.notify();
                     })),
             )
@@ -2011,9 +2228,17 @@ impl SyncApp {
                             .text_color(p.muted)
                             .truncate()
                             .child(format!(
-                                "{}模式 · 冲突：{} · 排除：{} · {}{}",
+                                "{}模式 · 冲突：{} · 包含：{} · 排除：{} · {}{}",
                                 self.mode.label(),
                                 self.conflict.label(),
+                                {
+                                    let s = self.input_text(&self.include_input, cx);
+                                    if s.is_empty() {
+                                        "全部".to_string()
+                                    } else {
+                                        s
+                                    }
+                                },
                                 {
                                     let s = self.input_text(&self.exclude_input, cx);
                                     if s.is_empty() {
@@ -2107,6 +2332,15 @@ impl SyncApp {
                         .items_center()
                         .gap_3()
                         .flex_wrap()
+                        .child(div().text_xs().font_semibold().text_color(p.muted).child("包含"))
+                        .child(
+                            div().w(px(180.)).child(
+                                Input::new(&self.include_input)
+                                    .w_full()
+                                    .h(px(30.))
+                                    .disabled(busy),
+                            ),
+                        )
                         .child(div().text_xs().font_semibold().text_color(p.muted).child("排除"))
                         .child(
                             div().w(px(220.)).child(
@@ -2127,6 +2361,7 @@ impl SyncApp {
                                         this.stale = true;
                                     }
                                     this.confirm_pending = false;
+                                    this.save_config(cx);
                                     cx.notify();
                                 })),
                         )
@@ -2143,6 +2378,7 @@ impl SyncApp {
                                             "提醒：备份已关闭，含删除的同步将被阻止（本界面不提供裸删）。",
                                         );
                                     }
+                                    this.save_config(cx);
                                     cx.notify();
                                 })),
                         )
@@ -2502,6 +2738,7 @@ impl SyncApp {
             .child(div().text_xs().text_color(p.faint).child("展开 ▴"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.log_open = !this.log_open;
+                this.save_config(cx);
                 cx.notify();
             }));
 
@@ -2554,6 +2791,7 @@ impl SyncApp {
                             .child("收起 ▾")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.log_open = !this.log_open;
+                                this.save_config(cx);
                                 cx.notify();
                             })),
                     ),
@@ -2625,13 +2863,19 @@ impl SyncApp {
 impl Render for SyncApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 选择器回填的路径在这里写入输入框（set_value 需要 Window）。
+        let mut picked_applied = false;
         if let Some(text) = self.pending_left.take() {
             self.left_input
                 .update(cx, |s, cx| s.set_value(text, window, cx));
+            picked_applied = true;
         }
         if let Some(text) = self.pending_right.take() {
             self.right_input
                 .update(cx, |s, cx| s.set_value(text, window, cx));
+            picked_applied = true;
+        }
+        if picked_applied {
+            self.save_config(cx);
         }
 
         let p = palette(cx);
@@ -2761,28 +3005,51 @@ impl Render for SyncApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        count_deletes, default_backup_path, demo_diffs, fmt_size, parse_patterns,
-        parse_screenshot_args, CategoryFilter, CATEGORIES,
+        count_deletes, default_backup_path, demo_diffs, fmt_size, parse_cli, parse_patterns,
+        CategoryFilter, ConflictUi, ModeUi, CATEGORIES,
     };
     use crate::engine::{plan, ConflictPolicy, SyncMode};
     use std::path::{Path, PathBuf};
 
     #[test]
-    fn parse_screenshot_arg() {
-        let args = vec!["--screenshots".to_string(), "shots".to_string()];
+    fn parse_cli_args() {
         assert_eq!(
-            parse_screenshot_args(args.into_iter()),
+            parse_cli(["--screenshots", "shots"].map(str::to_string).into_iter()).unwrap(),
             Some(PathBuf::from("shots"))
         );
-        let args = vec!["--screenshots=out".to_string()];
         assert_eq!(
-            parse_screenshot_args(args.into_iter()),
+            parse_cli(["--screenshots=out"].map(str::to_string).into_iter()).unwrap(),
             Some(PathBuf::from("out"))
         );
-        assert_eq!(
-            parse_screenshot_args(vec!["/music".to_string()].into_iter()),
-            None
-        );
+        assert_eq!(parse_cli(std::iter::empty::<String>()).unwrap(), None);
+
+        let help = parse_cli(["--help"].map(str::to_string).into_iter()).unwrap_err();
+        assert_eq!(help.code, 0);
+        assert!(help.text.contains("--screenshots"));
+        let version = parse_cli(["-V"].map(str::to_string).into_iter()).unwrap_err();
+        assert_eq!(version.code, 0);
+        assert!(version.text.contains("ffs-rs "));
+
+        let unknown = parse_cli(["--bogus"].map(str::to_string).into_iter()).unwrap_err();
+        assert_eq!(unknown.code, 2);
+        let missing = parse_cli(["--screenshots"].map(str::to_string).into_iter()).unwrap_err();
+        assert_eq!(missing.code, 2);
+    }
+
+    #[test]
+    fn mode_and_conflict_config_roundtrip() {
+        for mode in [ModeUi::TwoWay, ModeUi::Mirror, ModeUi::Update] {
+            assert_eq!(ModeUi::from_config(mode.to_config()), mode);
+        }
+        for conflict in [
+            ConflictUi::KeepNewer,
+            ConflictUi::Skip,
+            ConflictUi::ReportOnly,
+        ] {
+            assert_eq!(ConflictUi::from_config(conflict.to_config()), conflict);
+        }
+        assert_eq!(ModeUi::from_config("corrupt"), ModeUi::TwoWay);
+        assert_eq!(ConflictUi::from_config("corrupt"), ConflictUi::KeepNewer);
     }
 
     #[test]
