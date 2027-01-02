@@ -23,10 +23,14 @@
 //!   关闭时不提供裸删，含删除的同步会被拒绝并说明原因。
 //! - 界面内部用自己的枚举镜像 SyncMode/ConflictPolicy，转换时按值传入。
 
+mod backup;
+mod cli;
 mod config;
 mod engine;
+mod remote;
+mod watch;
 
-use config::{AppConfig, ThemePref};
+use config::{Profile, ProfilesConfig, ThemePref};
 use engine::{
     plan, Action, CompareOptions, ConflictPolicy, DeletePolicy, DiffEntry, DiffKind, EntryKind,
     PlannedAction, SyncMode, SyncReport,
@@ -37,7 +41,7 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Disableable, StyledExt, Theme, ThemeMode, TitleBar};
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::prelude::{FluentBuilder as _, InteractiveElement as _};
 use gpui_kit::*;
 use smol::Timer;
 use std::path::{Path, PathBuf};
@@ -320,6 +324,14 @@ enum Msg {
     },
     /// 同步完成报告。
     SyncDone(SyncReport),
+    /// 实时监视检测到目录变化。
+    WatchChanged {
+        diffs: Vec<DiffEntry>,
+        left: PathBuf,
+        right: PathBuf,
+    },
+    /// 实时监视比较出错。
+    WatchError(String),
 }
 
 // ---------- 入口 ----------
@@ -388,17 +400,7 @@ struct CliExit {
 }
 
 fn help_text() -> String {
-    format!(
-        "ffs-rs {} — 文件夹比较与同步工具（独立实现）\n\n\
-         用法:\n  \
-           ffs-rs [选项]\n\n\
-         选项:\n  \
-           -h, --help               显示帮助\n  \
-           -V, --version            显示版本号\n  \
-           --screenshots <目录>     CI 专用离屏演示截图模式（仅 Windows 支持）\n\n\
-         不带参数启动图形界面；上次使用的目录与设置会自动保存并在下次启动恢复。",
-        env!("CARGO_PKG_VERSION")
-    )
+    cli::top_help()
 }
 
 /// 解析命令行参数。正常启动返回 `Ok(截图目录)`；帮助/版本/非法参数返回 `Err(输出与状态码)`。
@@ -452,20 +454,26 @@ fn parse_cli<I: Iterator<Item = String>>(mut args: I) -> Result<Option<PathBuf>,
 }
 
 /// 读取启动配置；截图模式始终使用默认配置，避免受用户本地设置影响。
-fn startup_config(screenshot_mode: bool) -> (AppConfig, Option<String>) {
+fn startup_config(screenshot_mode: bool) -> (ProfilesConfig, Option<String>) {
     if screenshot_mode {
-        return (AppConfig::default(), None);
+        return (ProfilesConfig::default(), None);
     }
     match config::load() {
         Ok(Some(cfg)) => (cfg, None),
-        Ok(None) => (AppConfig::default(), None),
-        Err(e) => (AppConfig::default(), Some(e)),
+        Ok(None) => (ProfilesConfig::default(), None),
+        Err(e) => (ProfilesConfig::default(), Some(e)),
     }
 }
 
 fn main() {
     install_crash_handler();
-    let screenshot_dir = match parse_cli(std::env::args().skip(1)) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = args.first() {
+        if cli::is_subcommand(first) {
+            std::process::exit(cli::run(args));
+        }
+    }
+    let screenshot_dir = match parse_cli(args.into_iter()) {
         Ok(dir) => dir,
         Err(exit) => {
             if exit.code == 0 {
@@ -764,6 +772,27 @@ fn default_backup_path(right: &Path) -> PathBuf {
 
 /// 校验左右目录：非空、存在、是目录、不是同一目录、互不嵌套。
 /// 嵌套（右在左内或左在右内）会让同步自我递归，必须拦下。
+/// 路径校验：本地目录沿用引擎口径；`sftp://` 位置只校验格式与是否相同。
+fn validate_paths(left: &str, right: &str) -> Result<(), String> {
+    let l_remote = remote::parse_location(left);
+    let r_remote = remote::parse_location(right);
+    if l_remote.is_some() || r_remote.is_some() {
+        if left.trim().is_empty() {
+            return Err("请先填写左侧目录路径".into());
+        }
+        if right.trim().is_empty() {
+            return Err("请先填写右侧目录路径".into());
+        }
+        if let (Some(l), Some(r)) = (&l_remote, &r_remote) {
+            if l == r {
+                return Err("左右远程目录相同，无需同步".into());
+            }
+        }
+        return Ok(());
+    }
+    validate_dirs(Path::new(left), Path::new(right))
+}
+
 fn validate_dirs(left: &Path, right: &Path) -> Result<(), String> {
     for (name, p) in [("左侧", left), ("右侧", right)] {
         if p.as_os_str().is_empty() {
@@ -789,6 +818,23 @@ fn validate_dirs(left: &Path, right: &Path) -> Result<(), String> {
 }
 
 /// 解析逗号/分号分隔的过滤规则输入，去空白、去空项。
+fn parse_opt_u64(text: &str) -> Option<u64> {
+    let n = text.trim().parse::<u64>().ok()?;
+    (n > 0).then_some(n)
+}
+
+fn parse_watch_interval(text: &str) -> u64 {
+    text.trim().parse::<u64>().ok().unwrap_or(5).clamp(
+        config::MIN_WATCH_INTERVAL_SECS,
+        config::MAX_WATCH_INTERVAL_SECS,
+    )
+}
+
+fn parse_opt_usize(text: &str) -> Option<usize> {
+    let n = text.trim().parse::<usize>().ok()?;
+    (n > 0).then_some(n)
+}
+
 fn parse_patterns(text: &str) -> Vec<String> {
     text.split([',', ';', '，', '；'])
         .map(|s| s.trim().to_string())
@@ -964,6 +1010,8 @@ struct SyncApp {
     include_input: Entity<InputState>,
     exclude_input: Entity<InputState>,
     backup_input: Entity<InputState>,
+    retention_days_input: Entity<InputState>,
+    retention_versions_input: Entity<InputState>,
     /// CI 演示截图模式：不读写用户会话配置。
     screenshot_mode: bool,
     mode: ModeUi,
@@ -1006,6 +1054,17 @@ struct SyncApp {
     /// 先存这里，render 时（有 Window）再写入输入框。
     pending_left: Option<String>,
     pending_right: Option<String>,
+    /// 全部配置档与当前激活项。
+    profiles: ProfilesConfig,
+    /// 配置档内联重命名输入与状态。
+    rename_input: Entity<InputState>,
+    renaming: bool,
+    /// 实时监视开关、间隔与自动同步策略。
+    watch_enabled: bool,
+    watch_interval_secs: u64,
+    auto_sync: bool,
+    watch_interval_input: Entity<InputState>,
+    watcher: Option<watch::FsWatcher>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1014,16 +1073,17 @@ impl SyncApp {
         window: &mut Window,
         cx: &mut Context<Self>,
         screenshot_dir: Option<PathBuf>,
-        cfg: AppConfig,
+        cfg: ProfilesConfig,
         config_warning: Option<String>,
     ) -> Self {
         let screenshot_mode = screenshot_dir.is_some();
+        let cfg_p = cfg.active().clone();
         let left_input = cx.new(|cx| {
             let s = InputState::new(window, cx).placeholder("左侧目录路径，如 D:\\资料");
             let value = if screenshot_mode {
                 "D:\\演示\\左侧目录"
             } else {
-                &cfg.left
+                &cfg_p.left
             };
             if value.is_empty() {
                 s
@@ -1036,7 +1096,7 @@ impl SyncApp {
             let value = if screenshot_mode {
                 "E:\\演示\\右侧目录"
             } else {
-                &cfg.right
+                &cfg_p.right
             };
             if value.is_empty() {
                 s
@@ -1046,10 +1106,10 @@ impl SyncApp {
         });
         let include_input = cx.new(|cx| {
             let s = InputState::new(window, cx).placeholder("包含规则，留空 = 全部，如 *.rs");
-            if cfg.include.is_empty() {
+            if cfg_p.include.is_empty() {
                 s
             } else {
-                s.default_value(cfg.include.clone())
+                s.default_value(cfg_p.include.clone())
             }
         });
         let exclude_input = cx.new(|cx| {
@@ -1058,15 +1118,39 @@ impl SyncApp {
                 .default_value(if screenshot_mode {
                     "*.tmp"
                 } else {
-                    &cfg.exclude
+                    &cfg_p.exclude
                 })
+        });
+        let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("配置档名称"));
+        let watch_interval_input = cx.new(|cx| {
+            let s = InputState::new(window, cx).placeholder("5");
+            let v = if screenshot_mode {
+                5
+            } else {
+                cfg_p.watch_interval_secs
+            };
+            s.default_value(v.to_string())
         });
         let backup_input = cx.new(|cx| {
             let s = InputState::new(window, cx).placeholder("留空 = 右目录旁的 .ffs-backup");
-            if cfg.backup_dir.is_empty() {
+            if cfg_p.backup_dir.is_empty() {
                 s
             } else {
-                s.default_value(cfg.backup_dir.clone())
+                s.default_value(cfg_p.backup_dir.clone())
+            }
+        });
+        let retention_days_input = cx.new(|cx| {
+            let s = InputState::new(window, cx).placeholder("不限");
+            match cfg_p.backup_retention_days {
+                Some(d) => s.default_value(d.to_string()),
+                None => s,
+            }
+        });
+        let retention_versions_input = cx.new(|cx| {
+            let s = InputState::new(window, cx).placeholder("不限");
+            match cfg_p.backup_max_versions {
+                Some(n) => s.default_value(n.to_string()),
+                None => s,
             }
         });
 
@@ -1084,11 +1168,25 @@ impl SyncApp {
                             this.confirm_pending = false;
                         }
                         this.save_config(cx);
+                        this.restart_watcher(cx);
                         cx.notify();
                     }
                 },
             ));
         }
+        subscriptions.push(cx.subscribe_in(
+            &watch_interval_input,
+            window,
+            |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.watch_interval_secs =
+                        parse_watch_interval(&this.input_text(&this.watch_interval_input, cx));
+                    this.save_config(cx);
+                    this.restart_watcher(cx);
+                    cx.notify();
+                }
+            },
+        ));
         subscriptions.push(cx.subscribe_in(
             &backup_input,
             window,
@@ -1100,6 +1198,18 @@ impl SyncApp {
                 }
             },
         ));
+        for state in [&retention_days_input, &retention_versions_input] {
+            subscriptions.push(cx.subscribe_in(
+                state,
+                window,
+                |this, _, ev: &InputEvent, _, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        this.save_config(cx);
+                        cx.notify();
+                    }
+                },
+            ));
+        }
 
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
 
@@ -1108,7 +1218,7 @@ impl SyncApp {
             Timer::after(Duration::from_millis(100)).await;
             let alive = this
                 .update(cx, |this, cx| {
-                    if this.poll_messages() {
+                    if this.poll_messages(cx) {
                         cx.notify();
                     }
                 })
@@ -1147,20 +1257,22 @@ impl SyncApp {
             include_input,
             exclude_input,
             backup_input,
+            retention_days_input,
+            retention_versions_input,
             screenshot_mode,
             // 截图用镜像模式，能同时展示删除方向与确认口径；正常启动默认双向（最安全）。
             mode: if screenshot_mode {
                 ModeUi::Mirror
             } else {
-                ModeUi::from_config(&cfg.mode)
+                ModeUi::from_config(&cfg_p.mode)
             },
             conflict: if screenshot_mode {
                 ConflictUi::KeepNewer
             } else {
-                ConflictUi::from_config(&cfg.conflict)
+                ConflictUi::from_config(&cfg_p.conflict)
             },
-            use_hash: !screenshot_mode && cfg.use_hash,
-            backup_on: screenshot_mode || cfg.backup_on,
+            use_hash: !screenshot_mode && cfg_p.use_hash,
+            backup_on: screenshot_mode || cfg_p.backup_on,
             diffs: if screenshot_mode {
                 demo_diffs()
             } else {
@@ -1194,6 +1306,14 @@ impl SyncApp {
             log_open: screenshot_mode || cfg.log_open,
             pending_left: None,
             pending_right: None,
+            profiles: cfg,
+            rename_input,
+            renaming: false,
+            watch_enabled: !screenshot_mode && cfg_p.watch_enabled,
+            watch_interval_secs: cfg_p.watch_interval_secs,
+            auto_sync: !screenshot_mode && cfg_p.auto_sync,
+            watch_interval_input,
+            watcher: None,
             _subscriptions: subscriptions,
         };
         if screenshot_mode {
@@ -1203,41 +1323,222 @@ impl SyncApp {
         } else {
             if let Some(warning) = config_warning {
                 app.push_log(format!("配置读取异常：{warning}"));
-            } else if !cfg.left.is_empty() || !cfg.right.is_empty() {
+            } else if !cfg_p.left.is_empty() || !cfg_p.right.is_empty() {
                 app.push_log("已恢复上次会话配置（目录与同步设置自动保存）。");
             }
             app.push_log("就绪：选择左右目录后点「比较」，预览差异再同步。");
         }
+        app.restart_watcher(cx);
         app
     }
 
     // ----- 会话配置 -----
 
-    /// 收集当前界面设置并异步落盘；失败只记日志，不影响同步流程。
+    /// 收集当前界面设置并原子落盘；失败只记日志，不影响同步流程。
     fn save_config(&mut self, cx: &App) {
         if self.screenshot_mode {
             return;
         }
-        let cfg = AppConfig {
-            left: self.input_text(&self.left_input, cx),
-            right: self.input_text(&self.right_input, cx),
-            mode: self.mode.to_config().into(),
-            conflict: self.conflict.to_config().into(),
-            use_hash: self.use_hash,
-            backup_on: self.backup_on,
-            backup_dir: self.input_text(&self.backup_input, cx),
-            include: self.input_text(&self.include_input, cx),
-            exclude: self.input_text(&self.exclude_input, cx),
-            theme: if cx.theme().mode == ThemeMode::Dark {
-                ThemePref::Dark
-            } else {
-                ThemePref::Light
-            },
-            log_open: self.log_open,
-            settings_open: self.settings_open,
+        let left = self.input_text(&self.left_input, cx);
+        let right = self.input_text(&self.right_input, cx);
+        let backup_dir = self.input_text(&self.backup_input, cx);
+        let include = self.input_text(&self.include_input, cx);
+        let exclude = self.input_text(&self.exclude_input, cx);
+        let retention_days = parse_opt_u64(&self.input_text(&self.retention_days_input, cx));
+        let retention_versions =
+            parse_opt_usize(&self.input_text(&self.retention_versions_input, cx));
+        {
+            let p = self.profiles.active_mut();
+            p.backup_retention_days = retention_days;
+            p.backup_max_versions = retention_versions;
+            p.watch_enabled = self.watch_enabled;
+            p.watch_interval_secs = self.watch_interval_secs;
+            p.auto_sync = self.auto_sync;
+            p.left = remote::strip_credentials(&left);
+            p.right = remote::strip_credentials(&right);
+            p.mode = self.mode.to_config().into();
+            p.conflict = self.conflict.to_config().into();
+            p.use_hash = self.use_hash;
+            p.backup_on = self.backup_on;
+            p.backup_dir = backup_dir;
+            p.include = include;
+            p.exclude = exclude;
+        }
+        self.profiles.theme = if cx.theme().mode == ThemeMode::Dark {
+            ThemePref::Dark
+        } else {
+            ThemePref::Light
         };
-        if let Err(e) = config::save(&cfg) {
+        self.profiles.log_open = self.log_open;
+        self.profiles.settings_open = self.settings_open;
+        if let Err(e) = config::save(&self.profiles) {
             self.push_log(format!("保存会话配置失败: {e}"));
+        }
+    }
+
+    /// 切换/新建/重命名/删除配置档，并同步输入框与主题。
+    fn switch_profile(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profiles.active_id == id || !self.profiles.select(id) {
+            return;
+        }
+        self.renaming = false;
+        let p = self.profiles.active().clone();
+        self.apply_profile_inputs(&p, window, cx);
+        self.reset_for_profile(&p, cx);
+        self.save_config(cx);
+        self.push_log(format!("已切换配置档「{}」", p.name));
+        cx.notify();
+    }
+
+    fn new_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_config(cx);
+        let name = format!("配置 {}", self.profiles.profiles.len() + 1);
+        let base = self.profiles.active().clone();
+        let profile = Profile::create(name, Some(&base));
+        if let Err(e) = self.profiles.add(profile) {
+            self.push_log(format!("新建配置档失败: {e}"));
+            return;
+        }
+        let p = self.profiles.active().clone();
+        self.apply_profile_inputs(&p, window, cx);
+        self.reset_for_profile(&p, cx);
+        self.save_config(cx);
+        self.push_log(format!("已新建配置档「{}」（复制自当前配置）", p.name));
+        cx.notify();
+    }
+
+    fn toggle_profile_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.renaming {
+            let old = self.profiles.active().name.clone();
+            self.rename_input
+                .update(cx, |s, cx| s.set_value(old, window, cx));
+            self.renaming = true;
+        } else {
+            self.renaming = false;
+        }
+        cx.notify();
+    }
+
+    fn commit_profile_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new = self.input_text(&self.rename_input, cx);
+        let id = self.profiles.active_id.clone();
+        match self.profiles.rename(&id, &new) {
+            Ok(()) => {
+                self.renaming = false;
+                self.save_config(cx);
+                self.push_log(format!("已将配置档重命名为「{new}」"));
+            }
+            Err(e) => self.push_log(format!("重命名配置档失败: {e}")),
+        }
+        let _ = window;
+        cx.notify();
+    }
+
+    fn remove_active_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.profiles.active_id.clone();
+        let name = self.profiles.active().name.clone();
+        if let Err(e) = self.profiles.remove(&id) {
+            self.push_log(format!("删除配置档失败: {e}"));
+            return;
+        }
+        let p = self.profiles.active().clone();
+        self.apply_profile_inputs(&p, window, cx);
+        self.reset_for_profile(&p, cx);
+        self.save_config(cx);
+        self.push_log(format!("已删除配置档「{name}」，当前为「{}」", p.name));
+        cx.notify();
+    }
+
+    fn apply_profile_inputs(&mut self, p: &Profile, window: &mut Window, cx: &mut Context<Self>) {
+        self.left_input
+            .update(cx, |s, cx| s.set_value(p.left.clone(), window, cx));
+        self.right_input
+            .update(cx, |s, cx| s.set_value(p.right.clone(), window, cx));
+        self.include_input
+            .update(cx, |s, cx| s.set_value(p.include.clone(), window, cx));
+        self.exclude_input
+            .update(cx, |s, cx| s.set_value(p.exclude.clone(), window, cx));
+        self.backup_input
+            .update(cx, |s, cx| s.set_value(p.backup_dir.clone(), window, cx));
+        self.retention_days_input.update(cx, |s, cx| {
+            s.set_value(
+                p.backup_retention_days
+                    .map(|d| d.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            )
+        });
+        self.retention_versions_input.update(cx, |s, cx| {
+            s.set_value(
+                p.backup_max_versions
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            )
+        });
+    }
+
+    fn reset_for_profile(&mut self, p: &Profile, cx: &mut Context<Self>) {
+        self.mode = ModeUi::from_config(&p.mode);
+        self.conflict = ConflictUi::from_config(&p.conflict);
+        self.use_hash = p.use_hash;
+        self.backup_on = p.backup_on;
+        self.watch_enabled = !self.screenshot_mode && p.watch_enabled;
+        self.watch_interval_secs = p.watch_interval_secs;
+        self.auto_sync = !self.screenshot_mode && p.auto_sync;
+        self.diffs.clear();
+        self.compared = None;
+        self.stale = false;
+        self.confirm_pending = false;
+        self.plan_len = None;
+        self.delete_count = 0;
+        self.selected_diff = None;
+        self.busy = Busy::Idle;
+        self.progress_done = 0;
+        self.progress_total = 0;
+        self.progress_text.clear();
+        let theme = match self.profiles.theme {
+            ThemePref::Dark => ThemeMode::Dark,
+            ThemePref::Light => ThemeMode::Light,
+        };
+        Theme::change(theme, None, cx);
+        apply_argus_tokens(cx);
+    }
+
+    /// 立即按当前保留策略清理旧备份版本（不删除非版本目录）。
+    fn prune_backups_now(&mut self, cx: &App) {
+        let right = match self.input_text(&self.right_input, cx).is_empty() {
+            true => None,
+            false => Some(PathBuf::from(self.input_text(&self.right_input, cx))),
+        };
+        let base = match right {
+            Some(r) => self.resolved_backup_path(&r, cx),
+            None => self.input_text(&self.backup_input, cx).into(),
+        };
+        if base.as_os_str().is_empty() {
+            self.push_log("请先填写右目录或备份目录，再清理旧备份。");
+            return;
+        }
+        let days = parse_opt_u64(&self.input_text(&self.retention_days_input, cx));
+        let max_versions = parse_opt_usize(&self.input_text(&self.retention_versions_input, cx));
+        if days.is_none() && max_versions.is_none() {
+            self.push_log("请先设置备份保留天数或最多份数，再清理旧备份。");
+            return;
+        }
+        match backup::prune_versions(&base, days, max_versions, false) {
+            Ok(report) => {
+                self.push_log(format!(
+                    "备份清理（{}）：{}",
+                    base.display(),
+                    report.summary()
+                ));
+                for (name, err) in report.errors {
+                    self.push_log(format!("清理失败: {name} — {err}"));
+                }
+            }
+            Err(e) => self.push_log(format!("读取备份目录失败 {}: {e}", base.display())),
         }
     }
 
@@ -1292,7 +1593,7 @@ impl SyncApp {
     // ----- 后台消息处理 -----
 
     /// 排空 channel 并处理；返回是否有状态变化需要重绘。
-    fn poll_messages(&mut self) -> bool {
+    fn poll_messages(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(rx) = self.rx.take() else {
             return false;
         };
@@ -1305,12 +1606,12 @@ impl SyncApp {
             return false;
         }
         for msg in msgs {
-            self.handle_msg(msg);
+            self.handle_msg(msg, cx);
         }
         true
     }
 
-    fn handle_msg(&mut self, msg: Msg) {
+    fn handle_msg(&mut self, msg: Msg, cx: &mut Context<Self>) {
         match msg {
             Msg::Picked { side, path } => match path {
                 Some(p) => {
@@ -1407,8 +1708,131 @@ impl SyncApp {
                 self.stale = true;
                 self.confirm_pending = false;
                 self.push_log("提示：目录内容已变化，如需再次同步请先重新比较。");
+                self.resume_watcher(cx);
             }
+            Msg::WatchChanged { diffs, left, right } => {
+                if self.busy != Busy::Idle {
+                    return;
+                }
+                let total = diffs.len();
+                self.diffs = diffs;
+                self.selected_diff = None;
+                self.compared = Some((left, right));
+                self.stale = false;
+                self.confirm_pending = false;
+                self.refresh_plan_stats();
+                self.push_log(format!(
+                    "实时监视：检测到目录变化，已刷新差异（{total} 项，计划动作 {} 项）",
+                    self.plan_len.unwrap_or(0)
+                ));
+                // 自动同步安全边界：仅在无删除、无冲突/类型异常时自动执行。
+                if self.auto_sync {
+                    let has_conflict = self.diffs.iter().any(|d| {
+                        matches!(
+                            d.kind,
+                            DiffKind::Conflict | DiffKind::TypeMismatch | DiffKind::CaseConflict
+                        )
+                    });
+                    if self.delete_count > 0 {
+                        self.push_log("自动同步已跳过：当前计划包含删除，请在界面确认后手动执行。");
+                    } else if has_conflict {
+                        self.push_log("自动同步已跳过：存在冲突/类型不一致，需人工确认。");
+                    } else {
+                        self.push_log("自动同步：开始执行安全计划…");
+                        self.start_sync(cx);
+                    }
+                }
+            }
+            Msg::WatchError(msg) => self.push_log(format!("实时监视失败：{msg}")),
         }
+    }
+
+    // ----- 实时监视 -----
+
+    fn restart_watcher(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut w) = self.watcher.take() {
+            w.stop();
+        }
+        if !self.watch_enabled || self.screenshot_mode {
+            return;
+        }
+        let left = self.input_text(&self.left_input, cx);
+        let right = self.input_text(&self.right_input, cx);
+        if left.is_empty()
+            || right.is_empty()
+            || remote::is_remote(&left)
+            || remote::is_remote(&right)
+        {
+            return;
+        }
+        let (watcher, rx) = watch::FsWatcher::start(watch::WatchConfig {
+            left: PathBuf::from(left),
+            right: PathBuf::from(right),
+            options: CompareOptions {
+                use_hash: self.use_hash,
+                include: parse_patterns(&self.input_text(&self.include_input, cx)),
+                exclude: parse_patterns(&self.input_text(&self.exclude_input, cx)),
+                time_tolerance_secs: TIME_TOLERANCE_SECS,
+            },
+            interval: Duration::from_secs(self.watch_interval_secs),
+        });
+        let tx = self.tx.clone();
+        cx.spawn(async move |_, _| loop {
+            Timer::after(Duration::from_millis(100)).await;
+            while let Ok(ev) = rx.try_recv() {
+                let msg = match ev {
+                    watch::WatchEvent::Changed { diffs, left, right } => {
+                        Msg::WatchChanged { diffs, left, right }
+                    }
+                    watch::WatchEvent::Error(e) => Msg::WatchError(e),
+                };
+                if tx.send(msg).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        self.watcher = Some(watcher);
+    }
+
+    fn pause_watcher(&self) {
+        if let Some(w) = &self.watcher {
+            w.pause();
+        }
+    }
+
+    fn resume_watcher(&mut self, cx: &mut Context<Self>) {
+        if let Some(w) = &self.watcher {
+            w.resume();
+        }
+        // 同步可能改过路径/过滤规则，重新建立基线避免误报。
+        self.restart_watcher(cx);
+    }
+
+    fn toggle_watch(&mut self, cx: &mut Context<Self>) {
+        self.watch_enabled = !self.watch_enabled;
+        if self.watch_enabled {
+            self.push_log(format!(
+                "已开启实时监视（每 {} 秒检查一次）",
+                self.watch_interval_secs
+            ));
+        } else {
+            self.push_log("已关闭实时监视。");
+        }
+        self.restart_watcher(cx);
+        self.save_config(cx);
+        cx.notify();
+    }
+
+    fn toggle_auto_sync(&mut self, cx: &mut Context<Self>) {
+        self.auto_sync = !self.auto_sync;
+        if self.auto_sync {
+            self.push_log("已开启自动同步（仅执行无删除、无冲突的安全计划）。");
+        } else {
+            self.push_log("已关闭自动同步。");
+        }
+        self.save_config(cx);
+        cx.notify();
     }
 
     // ----- 用户动作 -----
@@ -1485,13 +1909,15 @@ impl SyncApp {
         if self.busy != Busy::Idle {
             return;
         }
-        let left = PathBuf::from(self.input_text(&self.left_input, cx));
-        let right = PathBuf::from(self.input_text(&self.right_input, cx));
-        if let Err(e) = validate_dirs(&left, &right) {
+        let left_text = self.input_text(&self.left_input, cx);
+        let right_text = self.input_text(&self.right_input, cx);
+        if let Err(e) = validate_paths(&left_text, &right_text) {
             self.push_log(format!("无法比较: {e}"));
             cx.notify();
             return;
         }
+        let left = PathBuf::from(&left_text);
+        let right = PathBuf::from(&right_text);
         let options = CompareOptions {
             use_hash: self.use_hash,
             include: parse_patterns(&self.input_text(&self.include_input, cx)),
@@ -1505,8 +1931,8 @@ impl SyncApp {
         self.progress_text = "正在比较…".into();
         self.push_log(format!(
             "开始比较：{}  ↔  {}{}",
-            left.display(),
-            right.display(),
+            remote::strip_credentials(&left_text),
+            remote::strip_credentials(&right_text),
             if self.use_hash {
                 "（哈希校验）"
             } else {
@@ -1515,7 +1941,8 @@ impl SyncApp {
         ));
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let result = engine::compare(&left, &right, &options).map_err(|e| e.to_string());
+            let result =
+                remote::compare(&left_text, &right_text, &options).map_err(|e| e.to_string());
             let _ = tx.send(Msg::CompareDone {
                 left,
                 right,
@@ -1587,7 +2014,18 @@ impl SyncApp {
                 ));
             }
         }
-        let delete_policy = DeletePolicy::Backup(backup_path.clone());
+        let active = self.profiles.active();
+        self.pause_watcher();
+        let delete_policy =
+            if active.backup_retention_days.is_some() || active.backup_max_versions.is_some() {
+                DeletePolicy::VersionedBackup {
+                    base: backup_path.clone(),
+                    retention_days: active.backup_retention_days,
+                    max_versions: active.backup_max_versions,
+                }
+            } else {
+                DeletePolicy::Backup(backup_path.clone())
+            };
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         self.busy = Busy::Syncing;
@@ -1603,14 +2041,23 @@ impl SyncApp {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let progress_tx = tx.clone();
-            let report = engine::execute(&plan, &left, &right, &delete_policy, &cancel, move |p| {
-                let _ = progress_tx.send(Msg::Progress {
-                    done: p.done,
-                    total: p.total,
-                    current: p.current,
-                    desc: p.action_desc,
-                });
-            });
+            let left_s = left.to_string_lossy().into_owned();
+            let right_s = right.to_string_lossy().into_owned();
+            let report = remote::execute(
+                &left_s,
+                &right_s,
+                &plan,
+                &delete_policy,
+                &cancel,
+                move |p| {
+                    let _ = progress_tx.send(Msg::Progress {
+                        done: p.done,
+                        total: p.total,
+                        current: p.current,
+                        desc: p.action_desc,
+                    });
+                },
+            );
             let _ = tx.send(Msg::SyncDone(report));
         });
         cx.notify();
@@ -1794,6 +2241,17 @@ impl SyncApp {
                     })),
             )
             .child(
+                Button::new("toggle-watch")
+                    .label(if self.watch_enabled {
+                        "监视中 ●"
+                    } else {
+                        "实时监视"
+                    })
+                    .when(self.watch_enabled, |b| b.secondary())
+                    .when(!self.watch_enabled, |b| b.ghost())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_watch(cx))),
+            )
+            .child(
                 if self.confirm_pending {
                     Button::new("sync").label(sync_label).danger()
                 } else {
@@ -1828,6 +2286,26 @@ impl SyncApp {
         let total = self.diffs.len();
         let plan_len = self.plan_len.unwrap_or(0);
         let selected = self.selected_diff.and_then(|i| self.diffs.get(i));
+        let active_id = self.profiles.active_id.clone();
+        let profile_items: Vec<(String, String, String, bool)> = self
+            .profiles
+            .profiles
+            .iter()
+            .map(|pr| {
+                let l = Self::folder_short_name(&pr.left, "—");
+                let r = Self::folder_short_name(&pr.right, "—");
+                let pair = match (l.as_str(), r.as_str()) {
+                    ("—", "—") => "未设置目录".to_string(),
+                    (l, "—") => format!("{l} → —"),
+                    ("—", r) => format!("— → {r}"),
+                    (l, r) => format!("{l} ⇄ {r}"),
+                };
+                (pr.id.clone(), pr.name.clone(), pair, pr.id == active_id)
+            })
+            .collect();
+        let profile_count = profile_items.len();
+        let can_remove = profile_count > 1;
+        let busy = self.busy != Busy::Idle;
 
         div()
             .w(px(228.))
@@ -1837,6 +2315,129 @@ impl SyncApp {
             .bg(p.surface_strong)
             .border_r_1()
             .border_color(p.stroke)
+            // 配置档列表（多组目录对）
+            .child(
+                div()
+                    .px_3()
+                    .pt_3()
+                    .pb_1()
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(p.faint)
+                    .child(format!("配置档 ({profile_count})"))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("profile-new")
+                            .text_xs()
+                            .text_color(p.accent)
+                            .child("+ 新建")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.new_profile(window, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .mx_2()
+                    .p_2()
+                    .rounded(px(8.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.stroke)
+                    .v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("profile-list")
+                            .max_h(px(132.))
+                            .overflow_y_scroll()
+                            .v_flex()
+                            .gap_1()
+                            .children(profile_items.into_iter().enumerate().map(
+                                |(idx, (id, name, pair, active))| {
+                                    div()
+                                        .id(("profile-item", idx))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .bg(if active { p.selected } else { p.bg })
+                                        .border_l_3()
+                                        .border_color(if active { p.accent } else { p.stroke })
+                                        .v_flex()
+                                        .gap_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(if active { p.accent } else { p.ink })
+                                                .truncate()
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_family(Self::mono_family())
+                                                .text_color(p.faint)
+                                                .truncate()
+                                                .child(pair),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.switch_profile(&id, window, cx);
+                                        }))
+                                },
+                            )),
+                    )
+                    .when(self.renaming, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .pt_1()
+                                .child(
+                                    div().w(px(120.)).child(
+                                        Input::new(&self.rename_input)
+                                            .w_full()
+                                            .h(px(26.))
+                                            .disabled(busy),
+                                    ),
+                                )
+                                .child(Button::new("rename-ok").label("保存").ghost().on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.commit_profile_rename(window, cx);
+                                    }),
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .pt_1()
+                            .child(
+                                Button::new("rename-profile")
+                                    .label("重命名")
+                                    .ghost()
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_profile_rename(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("remove-profile")
+                                    .label("删除")
+                                    .ghost()
+                                    .disabled(busy || !can_remove)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.remove_active_profile(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
             // 配置面板（对应原软件 Configuration）
             .child(
                 div()
@@ -2228,7 +2829,7 @@ impl SyncApp {
                             .text_color(p.muted)
                             .truncate()
                             .child(format!(
-                                "{}模式 · 冲突：{} · 包含：{} · 排除：{} · {}{}",
+                                "{}模式 · 冲突：{} · 包含：{} · 排除：{} · {}{}{}",
                                 self.mode.label(),
                                 self.conflict.label(),
                                 {
@@ -2256,6 +2857,19 @@ impl SyncApp {
                                     " · 删除进备份"
                                 } else {
                                     " · 不删除"
+                                },
+                                if self.watch_enabled {
+                                    format!(
+                                        " · 监视 {}{}",
+                                        self.watch_interval_secs,
+                                        if self.auto_sync {
+                                            "s/自动同步"
+                                        } else {
+                                            "s"
+                                        }
+                                    )
+                                } else {
+                                    String::new()
                                 }
                             )),
                     )
@@ -2362,6 +2976,7 @@ impl SyncApp {
                                     }
                                     this.confirm_pending = false;
                                     this.save_config(cx);
+                                    this.restart_watcher(cx);
                                     cx.notify();
                                 })),
                         )
@@ -2395,6 +3010,80 @@ impl SyncApp {
                                 .text_xs()
                                 .text_color(p.faint)
                                 .child(format!("容差 {} 秒", TIME_TOLERANCE_SECS)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(p.muted)
+                                .child("版本化备份"),
+                        )
+                        .child(
+                            div().w(px(70.)).child(
+                                Input::new(&self.retention_days_input)
+                                    .w_full()
+                                    .h(px(28.))
+                                    .disabled(busy),
+                            ),
+                        )
+                        .child(div().text_xs().text_color(p.faint).child("天"))
+                        .child(
+                            div().w(px(70.)).child(
+                                Input::new(&self.retention_versions_input)
+                                    .w_full()
+                                    .h(px(28.))
+                                    .disabled(busy),
+                            ),
+                        )
+                        .child(div().text_xs().text_color(p.faint).child("份（留空 = 不限）"))
+                        .child(
+                            Button::new("prune-backups")
+                                .label("清理旧备份")
+                                .ghost()
+                                .disabled(busy || !self.backup_on)
+                                .on_click(cx.listener(|this, _, _, cx| this.prune_backups_now(cx))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(
+                            Switch::new("watch-switch")
+                                .label("实时监视")
+                                .checked(self.watch_enabled)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_watch(cx))),
+                        )
+                        .child(
+                            div().w(px(64.)).child(
+                                Input::new(&self.watch_interval_input)
+                                    .w_full()
+                                    .h(px(28.))
+                                    .disabled(!self.watch_enabled),
+                            ),
+                        )
+                        .child(div().text_xs().text_color(p.faint).child("秒检查一次"))
+                        .child(
+                            Switch::new("auto-sync-switch")
+                                .label("自动同步（安全计划）")
+                                .checked(self.auto_sync)
+                                .disabled(!self.watch_enabled)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_sync(cx))),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.faint)
+                                .child("含删除或冲突时不自动执行"),
                         ),
                 ),
         )

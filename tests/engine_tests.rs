@@ -1,6 +1,10 @@
 //! 同步引擎集成测试。临时目录自建（不引 tempfile），mtime 用 std::fs::set_times 设置。
 //! 用 #[path] 直接引入引擎源码，不依赖 crate 名 / lib.rs 是否存在。
 
+#[path = "../src/backup.rs"]
+#[allow(dead_code)]
+mod backup;
+
 #[path = "../src/engine.rs"]
 #[allow(dead_code)] // 引擎以私有模块引入时，未用到的 pub 变体会误报
 mod engine;
@@ -694,4 +698,43 @@ fn mirror_delete_symlink_itself_not_target() {
     assert!(report.failures.is_empty(), "{report:?}");
     assert!(fs::symlink_metadata(right.join("stale_link")).is_err());
     assert_eq!(fs::read_to_string(&outside_file).unwrap(), "keep-me");
+}
+
+#[test]
+fn versioned_backup_prunes_old_versions() {
+    use crate::backup::list_versions;
+
+    let tmp = TempDir::new("versioned-backup");
+    let (left, right) = tmp.pair();
+    let backup = tmp.path().join("backup");
+
+    // 预先造 3 个旧版本目录 + 一个非版本目录
+    for name in ["20260101-000000Z", "20260102-000000Z", "20260103-000000Z"] {
+        let d = backup.join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("old.txt"), "old").unwrap();
+    }
+    let notes = backup.join("user-notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("keep.txt"), "keep").unwrap();
+
+    // 镜像同步产生一个额外文件，右侧多余文件删除并进入新版本备份
+    write(&right, "extra.txt", "extra");
+    let report = run(
+        &left,
+        &right,
+        SyncMode::Mirror,
+        ConflictPolicy::Skip,
+        &DeletePolicy::VersionedBackup {
+            base: backup.clone(),
+            retention_days: None,
+            max_versions: Some(2),
+        },
+    );
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(report.deleted, 1);
+    let versions = list_versions(&backup).unwrap();
+    assert_eq!(versions.len(), 2, "仅保留最新 2 份");
+    assert_eq!(report.pruned_versions, 2);
+    assert!(notes.join("keep.txt").is_file(), "非备份目录不受影响");
 }

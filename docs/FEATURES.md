@@ -139,9 +139,10 @@
 
 ### 4.2 删除
 
-- 界面仅构造 `DeletePolicy::Backup`，**不提供裸删或回收站**；「删除进备份目录」开关关闭时，任何含删除的计划会被拒绝。
+- 界面按是否设置保留策略构造 `DeletePolicy::Backup` 或 `DeletePolicy::VersionedBackup`，**不提供裸删或回收站**；「删除进备份目录」开关关闭时，任何含删除的计划会被拒绝。
 - 备份默认路径为右目录同级的 `.ffs-backup`（右目录无父目录时为其内部），可在设置中修改；若备份路径位于同步根目录内部，执行前记日志提醒。
-- 备份结构：`<备份根>/<YYYYMMDD-HHMMSSZ>/left|right/<相对路径>`；同秒多次执行自动加 `-1`、`-2` 后缀；目标已存在自动加 `.1`、`.2` 后缀，**绝不覆盖已有备份**。
+- 备份结构：`<备份根>/<YYYYMMDD-HHMMSSZ[-N]>/left|right/<相对路径>`；同秒多次执行自动加 `-1`、`-2` 后缀（也用于版本化删除的多次备份）；目标已存在自动加 `.1`、`.2` 后缀，**绝不覆盖已有备份**。
+- **版本化保留**：设置「保留天数」和/或「最多份数」后，整批同步结束时按 UTC 时间从新到旧保留，自动清理旧版本；也可点击「清理旧备份」或运行 `backup prune` 手动执行。清理只处理严格匹配 `YYYYMMDD-HHMMSSZ[-N]` 的目录，非版本目录与符号链接一律跳过。`SyncReport.pruned_versions` 记录清理份数。
 - 删除目录前校验确实为空；只读文件（Windows）先清只读位再删。
 - 引擎通用 API 另有 `DeletePolicy::RecycleBin`（Linux XDG Trash / macOS `~/.Trash` 已实现，Windows 返回 `Unsupported`）与 `DeletePolicy::Permanent`，当前 GUI 均未开放。
 
@@ -149,37 +150,60 @@
 
 当计划含删除项时，第一次点击「同步」**不执行任何写入**，只进入确认状态：按钮变为「确认同步（删除 N 项）」并输出备份目录路径；第二次点击才真正执行。修改目录、过滤、哈希、模式、冲突策略或备份路径都会立即清除确认状态，防止设置变更后沿用旧确认。
 
-### 4.4 会话配置
+### 4.4 多组配置档（会话配置）
 
 | 平台 | 路径 |
 | --- | --- |
 | Windows | `%APPDATA%\ffs-rs\config.json` |
 | Linux / macOS | `$XDG_CONFIG_HOME/ffs-rs/config.json`（未设置时为 `~/.config/ffs-rs/config.json`） |
 
-- 自动保存：路径、包含/排除规则、模式、冲突策略、哈希开关、备份开关与路径、主题、日志/设置卡片展开状态；每次设置变更即通过临时文件 + `sync_all` + 重命名原子落盘。
-- 自动恢复：启动时读取；字段带 `#[serde(default)]`，兼容旧版本与部分配置；未知字段忽略。
-- 文件损坏或超过 64 KB 时回退默认值并在日志中提示，不阻塞启动。
+- v2 格式含 `profiles: Profile[]`、`active_id`、`theme`、`log_open`、`settings_open`；每个配置档保存目录对、包含/排除规则、模式、冲突策略、哈希/备份开关与路径、备份保留策略、实时监视与自动同步设置。
+- v1（扁平单组配置）启动时自动迁移为含一个配置档的 v2，不丢原设置；字段均带 `#[serde(default)]`，未知字段忽略。
+- 每次设置变更即通过临时文件 + `sync_all` + 重命名原子落盘；最多 64 个配置档，至少保留一个；文件损坏或超过 128 KB 时回退默认值并记日志。
 - 演示截图模式（`--screenshots`）不读写用户配置。
-- 配置不含比较结果与凭据；目录与备份路径以明文保存。
+- 配置不含比较结果与凭据；SFTP URL 中内嵌的密码在入盘前被剥离，目录与备份路径以明文保存。
 
-### 4.5 命令行
+### 4.5 命令行（批处理模式）
 
-| 参数 | 说明 |
+无参数或 GUI 选项启动图形界面；以子命令开头则直接进入无界面批处理模式：
+
+| 子命令 | 用途 |
 | --- | --- |
-| 无参数 | 启动图形界面 |
-| `-h`, `--help` | 输出帮助并退出（码 0） |
-| `-V`, `--version` | 输出版本并退出（码 0） |
-| `--screenshots <目录>` / `--screenshots=<目录>` | CI 专用离屏演示截图模式：填充 12 条虚构差异、渲染主界面保存为 `<目录>/main.png` 后退出；**不读取真实目录**，仅 Windows 支持离屏渲染 |
-| 其他参数 | 输出错误并退出（码 2） |
+| `sync` | 比较并按计划同步；支持 `--left/--right/--profile/--config`、`--mode`、`--conflict`、`--include/--exclude`、`--hash`、`--backup/--recycle/--permanent`、`--days/--max-versions`、`--dry-run`、`--yes`、`--json` |
+| `compare` | 仅输出差异列表（文本或 `--json`），不修改文件 |
+| `backup list` / `backup prune` | 枚举版本 / 按保留策略清理，支持 `--dry-run` 与 `--json` |
+| `profiles list/show/add/remove/use` | 管理多组配置档，支持 `--config` 指定独立配置文件 |
+| `remote test/list` | 测试 SFTP 连接与列举远程文件树 |
 
-## 5. 界面边界与已知限制
+GUI 选项：`-h`/`--help`、`-V`/`--version`、`--screenshots <目录>`（CI 专用离屏演示截图：填充 12 条虚构差异，渲染主界面存为 `<目录>/main.png` 后退出，仅 Windows 支持离屏渲染；不读取真实目录）。
+
+退出码：`0` 成功；`1` 运行/同步失败（含逐项失败或取消）；`2` 参数/配置错误；`3` `--dry-run` 存在待执行变更。安全边界：计划含删除时必须 `--yes`；`--permanent` 必须 `--yes`；`--backup/--recycle/--permanent` 互斥。
+
+## 5. 实时监控与自动同步
+
+- `watch::FsWatcher` 在独立后台线程按可配置间隔（1–3600 秒，默认 5 秒）调用 `engine::compare` 生成差异签名（路径、类别、大小、mtime），与基线不同才上报 `WatchChanged`；目录不存在或读取失败时报告一次错误，恢复后继续。
+- 路径/包含/排除/哈希/间隔变更或切换配置档会重启监视器；开始同步时 `pause()` 并清空基线，同步完成后 `resume()` 重建基线，避免自触发与误报。
+- 收到变化后自动刷新差异网格与计划统计；开启「自动同步」时仅在计划**无删除、无冲突/类型不一致**时自动执行，否则记日志要求人工确认。
+- 实时监视仅支持本地目录对；任一侧为 `sftp://` 时自动跳过监视器（避免频繁网络轮询）。
+
+## 6. SFTP 远程目录
+
+- 任一或两侧路径可为 `sftp://[user[:password]@]host[:port]/path`；缺省端口 22，缺省用户取 `USER`/`USERNAME`。
+- 认证优先级：URL 密码 > `FFS_SFTP_PASSWORD` > 私钥（`FFS_SFTP_KEY`，默认 `~/.ssh/id_ed25519`、`~/.ssh/id_rsa`，口令 `FFS_SFTP_KEY_PASSPHRASE`）。
+- 主机密钥默认按 `~/.ssh/known_hosts` 严格校验，密钥变更始终拒绝；仅当 `FFS_SFTP_ACCEPT_NEW_HOST=1` 时允许首次写入新主机密钥（TOFU）。
+- 远程文件树收集为与本地一致的 `Meta` 映射，交给 `engine::classify` / `engine::plan` 判定；`--hash` 模式下经 SFTP 读取并用同一 `ContentHasher` 计算哈希。
+- 执行阶段：上传先写同目录 `.ffs-rs-tmp-` 临时文件再重命名并设 mtime；删除远程文件走 `DeletePolicy::Backup` 时先把内容下载到本地备份目录再删除远端，远程空目录在备份中以 `*.ffs-dir` 标记记录。远程侧不支持系统回收站删除。
+- 相对路径仅允许普通分量，拒绝 `..` 与绝对路径；符号链接记录但不跟随/不复制。
+
+## 7. 界面边界与已知限制
 
 - 对照网格最多渲染 **500** 行，超出时给出总数提示，避免大目录导致界面卡顿；同步仍以完整计划为准，不受渲染上限影响。
 - 日志最多保留 **1000** 行，超出丢弃最早记录。
 - 不跟随符号链接，不提供符号链接同步选项。
 - 过滤语法为简化通配，不兼容 FreeFileSync 过滤器的全部语义（如布尔组合、正则表达式、大小/属性条件）。
 - 不兼容 `.ffs_gui` / `.ffs_batch` 配置文件。
-- 不支持实时同步、批处理脚本、多版本化删除、FTP/SFTP/云存储。
+- 远程目录仅支持 SFTP，不含 FTP / WebDAV / 云盘；实时监视不支持远程目录。
+- 不含 FreeFileSync 的 RealTimeSync 配置导入与 `.ffs_batch` 脚本格式。
 - 长路径依赖操作系统与 Rust 标准库处理，未做 `\\?\` 前缀改写。
 - Linux 无原生文件夹选择器时（缺 zenity/kdialog/XDG portal），可在输入框手动填写路径；Windows/macOS 使用 `rfd`。
 - Release 构建 `opt-level = 1`：规避上游 `gpui-base` VirtualList 在 Windows `opt-level = 3` 下的析构崩溃（见 `Cargo.toml` 注释）。

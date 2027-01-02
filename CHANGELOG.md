@@ -2,6 +2,17 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 0.2.0
+
+### 新增
+
+- **多组目录对配置档**：侧栏新建/切换/重命名/删除配置档；v1 单组配置自动迁移到 v2；`profiles` 子命令支持脚本化管理。
+- **版本化删除**：`DeletePolicy::VersionedBackup` 与 `backup.rs`，按保留天数/最多份数自动清理旧版本，支持手动「清理旧备份」与 `backup list/prune`；只处理合法版本目录。
+- **实时监控同步**：`watch.rs` 后台快照轮询、变化签名与防抖；工具栏监视开关、间隔设置与安全自动同步策略（无删除/无冲突）。
+- **批处理命令行模式**：`cli.rs` 提供 `sync` / `compare` / `backup` / `profiles` / `remote` 子命令、`--dry-run`、`--json`、`--yes` 与语义化退出码（0/1/2/3）。
+- **SFTP 远程目录**：`remote.rs` 基于纯 Rust `russh` + `russh-sftp`，支持任一侧 `sftp://...` 双向比较与同步、主机密钥严格校验、主机密钥与密码环境变量、远程删除进本地版本备份。
+- 依赖新增 `russh`、`russh-sftp`、`tokio`（纯 Rust，可交叉编译到 Windows）。
+
 ## Unreleased
 
 ### 新增

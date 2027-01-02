@@ -1,6 +1,6 @@
 [package]
 name = "ffs-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "独立实现的文件夹比较与同步工具（GPUI 界面，非 FreeFileSync 官方）"
 
@@ -17,6 +17,18 @@ smol = "2"
 # 会话配置（自动保存/恢复）序列化；crate 已由 gpui-kit 间接引入。
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 纯 Rust SSH/SFTP 实现（无 libssh2/OpenSSL 动态库依赖，可交叉编译到 Windows）
+russh = { version = "0.67", default-features = false, features = [
+    "ring",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-ecdh",
+    "key-rsa",
+    "key-ecdsa",
+    "hash-sha1",
+] }
+russh-sftp = "4.0"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time"] }
 
 # 原生文件夹选择器。按平台拆开，避免 Linux 的 portal/gtk 依赖污染
 # Windows 交叉编译：Windows 后端只依赖 windows-sys，可从 Linux 交叉编译；

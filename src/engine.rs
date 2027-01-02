@@ -51,6 +51,12 @@ pub enum ConflictPolicy {
 pub enum DeletePolicy {
     /// 移到备份目录：`<备份根>/<时间戳UTC>/left|right/<相对路径>`，不覆盖已有备份。
     Backup(PathBuf),
+    /// 版本化备份删除：同 Backup，但整批执行后按保留天数/份数清理旧版本。
+    VersionedBackup {
+        base: PathBuf,
+        retention_days: Option<u64>,
+        max_versions: Option<usize>,
+    },
     /// 移到系统回收站。Linux（XDG Trash）/ macOS（~/.Trash）已实现；
     /// Windows 未实现，执行时逐项报错，建议改用 Backup。
     RecycleBin,
@@ -188,6 +194,8 @@ pub struct SyncReport {
     pub failures: Vec<(PathBuf, String)>,
     pub cancelled: bool,
     pub bytes_copied: u64,
+    /// 版本化备份策略自动清理的旧版本数。
+    pub pruned_versions: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -195,10 +203,10 @@ pub struct SyncReport {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct Meta {
-    kind: EntryKind,
-    size: Option<u64>,
-    mtime: Option<SystemTime>,
+pub(crate) struct Meta {
+    pub(crate) kind: EntryKind,
+    pub(crate) size: Option<u64>,
+    pub(crate) mtime: Option<SystemTime>,
 }
 
 /// 递归比较左右两个目录，返回按相对路径排序的差异列表（含 Same 项，
@@ -247,7 +255,10 @@ fn check_root(root: &Path, side: &str) -> io::Result<()> {
 }
 
 /// 遍历一侧，收集 rel_path -> Meta。不跟随符号链接。
-fn collect_side(root: &Path, options: &CompareOptions) -> io::Result<BTreeMap<PathBuf, Meta>> {
+pub(crate) fn collect_side(
+    root: &Path,
+    options: &CompareOptions,
+) -> io::Result<BTreeMap<PathBuf, Meta>> {
     let mut map = BTreeMap::new();
     let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
     while let Some(rel_dir) = stack.pop() {
@@ -300,7 +311,7 @@ fn collect_side(root: &Path, options: &CompareOptions) -> io::Result<BTreeMap<Pa
     Ok(map)
 }
 
-fn classify(
+pub(crate) fn classify(
     left: &Path,
     right: &Path,
     rel: &Path,
@@ -407,7 +418,11 @@ fn classify_files(
 }
 
 /// 返回 Some(true)=左较新，Some(false)=右较新，None=差在容差内或时间缺失。
-fn compare_mtime(l: Option<SystemTime>, r: Option<SystemTime>, tol: Duration) -> Option<bool> {
+pub(crate) fn compare_mtime(
+    l: Option<SystemTime>,
+    r: Option<SystemTime>,
+    tol: Duration,
+) -> Option<bool> {
     let (l, r) = (l?, r?);
     if let Ok(d) = l.duration_since(r) {
         if d > tol {
@@ -423,7 +438,7 @@ fn compare_mtime(l: Option<SystemTime>, r: Option<SystemTime>, tol: Duration) ->
 }
 
 /// 同目录仅大小写不同的名字（两侧并集上判断）标记为 CaseConflict。
-fn mark_case_conflicts(diffs: &mut [DiffEntry]) {
+pub(crate) fn mark_case_conflicts(diffs: &mut [DiffEntry]) {
     let mut groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for d in diffs.iter() {
         groups
@@ -448,7 +463,7 @@ fn mark_case_conflicts(diffs: &mut [DiffEntry]) {
 }
 
 /// 有包含模式时，剪掉既不命中、又没有命中后代的目录条目。
-fn prune_included_dirs(diffs: &mut Vec<DiffEntry>, options: &CompareOptions) {
+pub(crate) fn prune_included_dirs(diffs: &mut Vec<DiffEntry>, options: &CompareOptions) {
     if options.include.is_empty() {
         return;
     }
@@ -476,12 +491,12 @@ fn rel_to_slash(rel: &Path) -> String {
         .join("/")
 }
 
-fn is_excluded(rel: &Path, is_dir: bool, options: &CompareOptions) -> bool {
+pub(crate) fn is_excluded(rel: &Path, is_dir: bool, options: &CompareOptions) -> bool {
     let s = rel_to_slash(rel);
     options.exclude.iter().any(|p| match_pattern(p, &s, is_dir))
 }
 
-fn is_included(rel: &Path, is_dir: bool, options: &CompareOptions) -> bool {
+pub(crate) fn is_included(rel: &Path, is_dir: bool, options: &CompareOptions) -> bool {
     let s = rel_to_slash(rel);
     options.include.iter().any(|p| match_pattern(p, &s, is_dir))
 }
@@ -578,37 +593,59 @@ fn segment_match(pat: &str, text: &str) -> bool {
 // 内容哈希（自实现快速非加密哈希，不引依赖）
 // ---------------------------------------------------------------------------
 
-/// 文件内容哈希：FNV-1a 变体，按 8 字节分块混合，最后 splitmix64 收尾。
+/// 流式内容哈希（FNV-1a 变体，按 8 字节分块混合，splitmix64 收尾）。
 /// 非加密哈希，仅用于判断内容是否相同，理论上存在碰撞可能。
+pub(crate) struct ContentHasher {
+    hash: u64,
+    len: u64,
+}
+
+impl ContentHasher {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            hash: 0xcbf2_9ce4_8422_2325,
+            len: 0,
+        }
+    }
+
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.len += data.len() as u64;
+        let mut chunks = data.chunks_exact(8);
+        for c in &mut chunks {
+            self.hash ^= u64::from_le_bytes(c.try_into().expect("8 字节"));
+            self.hash = self.hash.wrapping_mul(Self::PRIME).rotate_left(13);
+        }
+        for &b in chunks.remainder() {
+            self.hash ^= b as u64;
+            self.hash = self.hash.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    pub(crate) fn finish(self) -> u64 {
+        let mut z = self.hash ^ self.len.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
 #[allow(clippy::chunks_exact_to_as_chunks)] // as_chunks 尚未稳定，保持 stable 兼容
 pub fn hash_file(path: &Path) -> io::Result<u64> {
     let mut file = fs::File::open(path)
         .map_err(|e| io::Error::new(e.kind(), format!("打开 {}: {e}", path.display())))?;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut len: u64 = 0;
+    let mut hasher = ContentHasher::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        len += n as u64;
-        let mut chunks = buf[..n].chunks_exact(8);
-        for c in &mut chunks {
-            hash ^= u64::from_le_bytes(c.try_into().expect("8 字节"));
-            hash = hash.wrapping_mul(PRIME).rotate_left(13);
-        }
-        for &b in chunks.remainder() {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(PRIME);
-        }
+        hasher.update(&buf[..n]);
     }
-    // splitmix64 收尾，混入长度
-    let mut z = hash ^ len.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    Ok(z ^ (z >> 31))
+    Ok(hasher.finish())
 }
 
 // ---------------------------------------------------------------------------
@@ -817,6 +854,27 @@ pub fn execute(
         done += 1;
     }
 
+    if let DeletePolicy::VersionedBackup {
+        base,
+        retention_days,
+        max_versions,
+    } = delete_policy
+    {
+        match crate::backup::prune_versions(base, *retention_days, *max_versions, false) {
+            Ok(pruned) => {
+                report.pruned_versions = pruned.removed.len();
+                for (name, err) in pruned.errors {
+                    report
+                        .failures
+                        .push((PathBuf::from(name), format!("清理旧备份失败: {err}")));
+                }
+            }
+            Err(e) => report
+                .failures
+                .push((base.clone(), format!("清理旧备份失败: {e}"))),
+        }
+    }
+
     progress(Progress {
         done,
         total,
@@ -830,7 +888,7 @@ pub fn execute(
     report
 }
 
-enum ExecError {
+pub(crate) enum ExecError {
     Cancelled,
     Failed(String),
 }
@@ -930,7 +988,7 @@ fn create_dir(root: &Path, item: &PlannedAction, report: &mut SyncReport) -> Res
     }
 }
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// 复制单个文件：临时文件 + 重命名，保留 mtime 与权限。返回复制字节数。
 fn copy_file(
@@ -1068,7 +1126,7 @@ fn remove_file_force(path: &Path) {
 // 删除（备份 / 回收站 / 永久）
 // ---------------------------------------------------------------------------
 
-fn delete_path(
+pub(crate) fn delete_path(
     root: &Path,
     item: &PlannedAction,
     side: &str,
@@ -1105,7 +1163,7 @@ fn delete_path(
             }
             Ok(())
         }
-        DeletePolicy::Backup(base) => {
+        DeletePolicy::Backup(base) | DeletePolicy::VersionedBackup { base, .. } => {
             if backup_root.is_none() {
                 *backup_root = Some(make_backup_root(base)?);
             }
@@ -1126,7 +1184,7 @@ fn delete_path(
 }
 
 /// `<base>/<YYYYMMDD-HHMMSSZ>`，同秒重跑自动加 `-1`、`-2` 后缀。
-fn make_backup_root(base: &Path) -> io::Result<PathBuf> {
+pub(crate) fn make_backup_root(base: &Path) -> io::Result<PathBuf> {
     let stamp = utc_stamp(SystemTime::now());
     let mut candidate = base.join(&stamp);
     let mut n = 1;
@@ -1139,7 +1197,7 @@ fn make_backup_root(base: &Path) -> io::Result<PathBuf> {
 }
 
 /// 目标已存在时加 `.1`、`.2` 后缀，绝不覆盖已有备份。
-fn unique_path(path: PathBuf) -> PathBuf {
+pub(crate) fn unique_path(path: PathBuf) -> PathBuf {
     if !path.exists() && fs::symlink_metadata(&path).is_err() {
         return path;
     }
@@ -1290,7 +1348,7 @@ fn utc_parts(t: SystemTime) -> (i64, u32, u32, u32, u32, u32) {
     )
 }
 
-fn utc_stamp(t: SystemTime) -> String {
+pub(crate) fn utc_stamp(t: SystemTime) -> String {
     let (y, mo, d, h, mi, s) = utc_parts(t);
     format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}Z")
 }

@@ -39,32 +39,77 @@
 
 侧栏「显示类别」可按差异类别筛选对照网格；点击任意行可在侧栏查看该项详情。
 
-## 功能（v0.1）
+## 功能（v0.2）
 
+- **多组目录对配置档**：侧栏或 `profiles` 子命令新建 / 切换 / 重命名 / 删除，自动保存恢复；旧版单组配置自动迁移
 - 双目录递归比较：大小 + 修改时间（2 秒容差），可选内容哈希校验
 - 差异分类：仅左 / 仅右 / 左新 / 右新 / 冲突 / 相同 / 类型不一致 / 大小写冲突
 - 同步模式：双向、镜像（左→右，删除右多余）、更新（左→右不删除）
 - 过滤规则：包含/排除通配（如 `*.rs`、`*.tmp`、`node_modules/`、`**/cache/**`），排除目录整棵剪枝
-- 同步前预览清单；执行逐项复制/删除/建目录，保留修改时间与权限
-- 失败逐项报告不中断全程，支持中途取消
-- 删除默认进备份目录（不覆盖已有备份），含删除的同步需二次确认；关闭备份开关时拒绝裸删
-- 冲突策略：保留较新 / 跳过 / 仅报告
-- 会话设置自动保存与恢复；浅/深色主题；`-h` / `-V` 命令行参数
-- 中文 GPUI 界面，Windows / Linux
+- 同步前预览清单；执行逐项复制/删除/建目录，保留修改时间与权限；失败逐项报告不中断，支持取消
+- **版本化删除**：`<备份根>/<UTC时间戳>/left|right/<相对路径>` 保留多份不覆盖；可按「保留天数 / 最多份数」自动或手动清理旧版本，绝不删除非版本目录
+- **实时监控同步**：可配置间隔（1–3600 秒）的跨平台快照监视；发现变化时刷新差异，可选自动同步（仅对无删除、无冲突的安全计划生效，同步期间自动暂停避免自触发）
+- **批处理命令行模式**：`sync` / `compare` / `backup` / `profiles` / `remote` 子命令，支持 `--dry-run`、`--json`、`--yes`、语义化退出码，适合定时任务与 CI
+- **SFTP 远程目录**：任一侧支持 `sftp://[user[:password]@]host[:port]/path`，纯 Rust 实现（无需 libssh2/OpenSSL），与本地目录双向同步；主机密钥按 `~/.ssh/known_hosts` 校验，密码不写入配置
+- 冲突策略：保留较新 / 跳过 / 仅报告；浅/深色主题；中文 GPUI 界面，Windows / Linux
+
+## 快速命令行示例
+
+```bash
+# 比较并输出 JSON 差异
+ffs-rs compare --left /data/a --right /data/b --json
+
+# 批处理镜像同步：先预览（退出码 3 表示有待执行变更）
+ffs-rs sync --profile "站点镜像" --dry-run --config ~/.config/ffs-rs/config.json
+
+# 确认执行含删除的同步，并只保留最近 30 天 / 20 份备份
+ffs-rs sync --left /data/a --right /data/b --mode mirror \
+  --days 30 --max-versions 20 --yes --json
+
+# 本地目录与 SFTP 双向同步（密码不落盘，可设 FFS_SFTP_PASSWORD）
+ffs-rs sync --left /data/site --right sftp://deploy@example.com:22/var/www --mode update
+
+# 管理备份与配置档
+ffs-rs backup list --backup /data/.ffs-backup
+ffs-rs backup prune --backup /data/.ffs-backup --days 30 --dry-run
+ffs-rs profiles list
+ffs-rs remote test sftp://deploy@example.com/var/www
+```
+
+详细参数见 `ffs-rs --help` 与 `ffs-rs <子命令> --help`；退出码：`0` 成功、`1` 运行/同步失败、`2` 参数错误、`3` `--dry-run` 有待执行变更。
+
+### SFTP 认证与主机密钥
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `FFS_SFTP_PASSWORD` | 密码认证（也可写在 `sftp://user:pass@host/path`，但不会存入配置；优先用环境变量） |
+| `FFS_SFTP_KEY` | 指定私钥文件（默认依次尝试 `~/.ssh/id_ed25519`、`~/.ssh/id_rsa`） |
+| `FFS_SFTP_KEY_PASSPHRASE` | 加密私钥口令 |
+| `FFS_SFTP_ACCEPT_NEW_HOST` | 设为 `1` 时允许把首次见到的主机密钥写入 `~/.ssh/known_hosts`；密钥变更始终拒绝 |
 
 ## 与原版的差异
 
-- 无实时同步（RealTimeSync）、无批处理脚本、无版本化/回收站多策略、无云存储（FTP/SFTP/Google Drive）、无符号链接同步选项
-- 过滤语法为简化通配，不兼容原版过滤器全部语义
-- 不兼容原版 `.ffs_gui` / `.ffs_batch` 配置文件
+- 无 FreeFileSync 的实时同步（RealTimeSync）配置格式兼容，但已提供内置目录监视与自动同步
+- 批处理为独立 CLI（非 `.ffs_batch` XML）；不兼容原版 `.ffs_gui` 配置
+- 远程目录目前仅支持 SFTP，不含 FTP / WebDAV / 云盘
+- 过滤语法为简化通配，不兼容原版过滤器全部语义；不提供符号链接同步选项
 
 ## 路线图
 
-- 多组目录对配置管理（当前为自动保存的单组会话配置）
-- 实时监控同步
-- 版本化删除（按日期保留多份）
-- 批处理命令行模式
-- SFTP 等远程目录
+已完成的原路线图：
+
+- [x] 多组目录对配置管理
+- [x] 实时监控同步
+- [x] 版本化删除（按日期/份数保留与清理）
+- [x] 批处理命令行模式
+- [x] SFTP 远程目录
+
+后续可选项：
+
+- FTP / WebDAV / 对象存储等更多远程后端
+- 多组配置档的批量任务编排与会话导入/导出
+- 版本化备份的按文件浏览与图形化恢复
+- 规则过滤器语法扩展
 
 ## 构建
 
@@ -88,9 +133,9 @@ Linux 构建需要 GPUI 的图形与字体链接库：`libxkbcommon-x11-dev libx
 | `.github/workflows/release.yml` | `v*` 标签、手动 | 打包 Windows zip / Linux tar.gz，生成 `SHA256SUMS.txt` 并创建 GitHub Release（手动触发只构建产物） |
 | `.github/dependabot.yml` | 每周 | Cargo 与 GitHub Actions 依赖更新 |
 
-会话配置保存在 `%APPDATA%\ffs-rs\config.json`（Windows）或 `$XDG_CONFIG_HOME/ffs-rs/config.json`（Linux/macOS，缺省 `~/.config/ffs-rs/config.json`）。
+多组配置档保存在 `%APPDATA%\ffs-rs\config.json`（Windows）或 `$XDG_CONFIG_HOME/ffs-rs/config.json`（Linux/macOS，缺省 `~/.config/ffs-rs/config.json`），只保存路径与设置，不保存密码。
 
-命令行：`-h`/`--help` 显示帮助，`-V`/`--version` 显示版本；`--screenshots <dir>` 为 CI 专用演示模式（填充演示差异列表，不读取真实目录，仅 Windows 支持离屏截图）。所有产物均在 Actions 页面提供下载。
+图形界面 `-h`/`--help` 显示帮助，`-V`/`--version` 显示版本；`--screenshots <dir>` 为 CI 专用演示模式（填充演示差异列表，不读取真实目录，仅 Windows 支持离屏截图）。所有产物均在 Actions 页面提供下载。
 
 ## 许可
 
