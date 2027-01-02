@@ -73,6 +73,8 @@ fn c(hex: u32) -> Hsla {
 #[derive(Clone, Copy)]
 struct Palette {
     accent: Hsla,
+    on_accent: Hsla,
+    on_danger: Hsla,
     ink: Hsla,
     muted: Hsla,
     faint: Hsla,
@@ -98,6 +100,8 @@ impl Palette {
         let warn = c(0xc27a00);
         Self {
             accent,
+            on_accent: c(0xffffff),
+            on_danger: c(0xffffff),
             ink: c(0x1b1c22),
             muted: c(0x5b5f6d),
             faint: c(0x8e92a0),
@@ -130,6 +134,8 @@ impl Palette {
         let warn = c(0xf4b446);
         Self {
             accent,
+            on_accent: c(0x00213b),
+            on_danger: c(0x2a0400),
             ink: c(0xf1f2f6),
             muted: c(0xa9adbb),
             faint: c(0x6f7384),
@@ -161,6 +167,35 @@ fn palette(cx: &App) -> Palette {
     } else {
         Palette::light()
     }
+}
+
+/// 将 Argus 语义色板同步到 gpui-kit 组件 token，使按钮、输入框焦点等
+/// 系统控件与自绘表面使用同一套强调色 / 破坏色（浅色 `#0067c0`，深色 `#4cc2ff`）。
+fn apply_argus_tokens(cx: &mut App) {
+    let p = palette(cx);
+    let lighten = Hsla {
+        a: 0.12,
+        ..c(0xffffff)
+    };
+    let darken = Hsla {
+        a: 0.12,
+        ..c(0x000000)
+    };
+    let t = &mut Theme::global_mut(cx).tokens;
+    t.accent = p.accent.into();
+    t.accent_foreground = p.on_accent.into();
+    t.primary = p.accent.into();
+    t.primary_hover = p.accent.blend(lighten).into();
+    t.primary_active = p.accent.blend(darken).into();
+    t.primary_foreground = p.on_accent.into();
+    t.button_primary = p.accent.into();
+    t.button_primary_hover = p.accent.blend(lighten).into();
+    t.button_primary_active = p.accent.blend(darken).into();
+    t.button_primary_foreground = p.on_accent.into();
+    t.danger = p.danger.into();
+    t.danger_foreground = p.on_danger.into();
+    t.button_danger = p.danger.into();
+    t.button_danger_foreground = p.on_danger.into();
 }
 
 // ---------- 界面内部枚举（镜像引擎枚举，避免要求引擎实现 Clone/Copy） ----------
@@ -338,6 +373,7 @@ fn main() {
                 )) as &'static [u8]),
             ]);
             Theme::change(ThemeMode::Light, None, cx);
+            apply_argus_tokens(cx);
             cx.bind_keys([
                 KeyBinding::new("alt-f4", QuitApp, None),
                 KeyBinding::new("f5", CompareHotkey, None),
@@ -1394,6 +1430,7 @@ impl SyncApp {
             ThemeMode::Dark
         };
         Theme::change(next, None, cx);
+        apply_argus_tokens(cx);
         cx.notify();
     }
 
