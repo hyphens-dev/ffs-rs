@@ -1,4 +1,4 @@
-//! 同步引擎集成测试。临时目录自建（不引 tempfile），mtime 用 filetime 设置。
+//! 同步引擎集成测试。临时目录自建（不引 tempfile），mtime 用 std::fs::set_times 设置。
 //! 用 #[path] 直接引入引擎源码，不依赖 crate 名 / lib.rs 是否存在。
 
 #[path = "../src/engine.rs"]
@@ -57,7 +57,12 @@ fn write(root: &Path, rel: &str, content: &str) -> PathBuf {
 }
 
 fn set_mtime(path: &Path, unix_secs: i64) {
-    filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(unix_secs, 0)).unwrap();
+    fs::set_times(
+        path,
+        std::fs::FileTimes::new()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix_secs as u64)),
+    )
+    .unwrap();
 }
 
 fn read(root: &Path, rel: &str) -> String {
@@ -199,7 +204,10 @@ fn exclude_and_include_filters() {
     assert!(find(&diffs, "src").is_some(), "命中文件的祖先目录应保留");
     assert!(find(&diffs, "keep.txt").is_none());
     assert!(find(&diffs, "src/readme.md").is_none());
-    assert!(find(&diffs, "node_modules").is_none(), "无命中后代的目录应剪掉");
+    assert!(
+        find(&diffs, "node_modules").is_none(),
+        "无命中后代的目录应剪掉"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -306,7 +314,11 @@ fn mirror_sync_deletes_extra_and_overwrites_right_newer() {
     assert!(report.failures.is_empty(), "{report:?}");
     assert_eq!(read(&right, "only_left.txt"), "L");
     assert_eq!(read(&right, "left_newer.txt"), "left-new");
-    assert_eq!(read(&right, "right_newer.txt"), "old", "镜像以左为准覆盖右新");
+    assert_eq!(
+        read(&right, "right_newer.txt"),
+        "old",
+        "镜像以左为准覆盖右新"
+    );
     assert!(!right.join("only_right.txt").exists(), "右侧多余文件应删除");
     assert!(!right.join("extra_dir").exists(), "右侧多余目录应删除");
     assert!(report.deleted >= 3);
@@ -496,7 +508,14 @@ fn cancel_before_start_and_midway() {
 
     // 预先取消：什么都不做
     let cancel = AtomicBool::new(true);
-    let report = execute(&plan, &left, &right, &DeletePolicy::Permanent, &cancel, |_| {});
+    let report = execute(
+        &plan,
+        &left,
+        &right,
+        &DeletePolicy::Permanent,
+        &cancel,
+        |_| {},
+    );
     assert!(report.cancelled);
     assert_eq!(report.copied, 0);
     assert!(!right.join("f0.txt").exists());

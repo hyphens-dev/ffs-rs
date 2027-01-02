@@ -11,8 +11,6 @@ gpui-kit = "0.12"
 # 靠 feature unification 生效（同 groove-rs）。
 gpui = { package = "gpui-pre", version = "0.3.15", features = ["test-support"] }
 gpui_platform = { package = "gpui-pre-platform", version = "0.3.15", features = ["test-support"] }
-# 引擎保留文件修改时间用。
-filetime = "0.2"
 # 差异列表里把 SystemTime 格式化为本地时间。
 chrono = "0.4"
 smol = "2"

@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::fs::FileTimes;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,6 +46,7 @@ pub enum ConflictPolicy {
 }
 
 /// 删除策略。
+#[allow(dead_code)] // 引擎为通用 API，部分变体当前界面未开放（如 Windows 回收站）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeletePolicy {
     /// 移到备份目录：`<备份根>/<时间戳UTC>/left|right/<相对路径>`，不覆盖已有备份。
@@ -125,6 +127,7 @@ pub struct DiffEntry {
 }
 
 /// 计划中的单个动作。
+#[allow(dead_code)] // DeleteLeft 供双向镜像等通用计划使用，当前界面仅镜像删除右侧
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     CopyLeftToRight,
@@ -208,11 +211,7 @@ struct Meta {
 /// - `src/*.log`：含 `/` 的模式从根目录起匹配整条相对路径。
 /// - `**/*.tmp`、`build/**`、`**/cache/**`：`**` 匹配零或多层目录；
 ///   `build/**` 同时命中 `build` 目录本身。
-pub fn compare(
-    left: &Path,
-    right: &Path,
-    options: &CompareOptions,
-) -> io::Result<Vec<DiffEntry>> {
+pub fn compare(left: &Path, right: &Path, options: &CompareOptions) -> io::Result<Vec<DiffEntry>> {
     check_root(left, "左侧")?;
     check_root(right, "右侧")?;
     let left_map = collect_side(left, options)?;
@@ -384,8 +383,8 @@ fn classify_files(
 
     if options.use_hash {
         // 大小不同则哈希必然不同，省一次读文件。
-        let same_content = l.size == r.size
-            && hash_file(&left.join(rel))? == hash_file(&right.join(rel))?;
+        let same_content =
+            l.size == r.size && hash_file(&left.join(rel))? == hash_file(&right.join(rel))?;
         if same_content {
             return Ok(DiffKind::Same); // 内容相同，即使时间不同
         }
@@ -408,11 +407,7 @@ fn classify_files(
 }
 
 /// 返回 Some(true)=左较新，Some(false)=右较新，None=差在容差内或时间缺失。
-fn compare_mtime(
-    l: Option<SystemTime>,
-    r: Option<SystemTime>,
-    tol: Duration,
-) -> Option<bool> {
+fn compare_mtime(l: Option<SystemTime>, r: Option<SystemTime>, tol: Duration) -> Option<bool> {
     let (l, r) = (l?, r?);
     if let Ok(d) = l.duration_since(r) {
         if d > tol {
@@ -585,6 +580,7 @@ fn segment_match(pat: &str, text: &str) -> bool {
 
 /// 文件内容哈希：FNV-1a 变体，按 8 字节分块混合，最后 splitmix64 收尾。
 /// 非加密哈希，仅用于判断内容是否相同，理论上存在碰撞可能。
+#[allow(clippy::chunks_exact_to_as_chunks)] // as_chunks 尚未稳定，保持 stable 兼容
 pub fn hash_file(path: &Path) -> io::Result<u64> {
     let mut file = fs::File::open(path)
         .map_err(|e| io::Error::new(e.kind(), format!("打开 {}: {e}", path.display())))?;
@@ -888,11 +884,7 @@ fn execute_one(
 
 /// 相对路径只能由普通分量组成，拒绝 `..`、绝对路径、盘符等穿越写法。
 fn validate_rel(rel: &Path) -> Result<(), ExecError> {
-    if rel.as_os_str().is_empty()
-        || !rel
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-    {
+    if rel.as_os_str().is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         return failed(format!("非法相对路径，拒绝执行: {}", rel.display()));
     }
     Ok(())
@@ -952,9 +944,8 @@ fn copy_file(
     let src = src_root.join(rel);
     let dst = dst_root.join(rel);
 
-    let src_md = fs::symlink_metadata(&src).map_err(|e| {
-        ExecError::Failed(format!("源文件不可用 {}: {e}", src.display()))
-    })?;
+    let src_md = fs::symlink_metadata(&src)
+        .map_err(|e| ExecError::Failed(format!("源文件不可用 {}: {e}", src.display())))?;
     if src_md.file_type().is_symlink() {
         return failed(format!("源是符号链接，拒绝复制: {}", src.display()));
     }
@@ -1044,7 +1035,7 @@ fn copy_to_temp(
     drop(output);
     // 先设时间再设权限：只读权限设上后，Windows 上改时间可能失败。
     if let Ok(mtime) = src_md.modified() {
-        filetime::set_file_mtime(tmp, filetime::FileTime::from_system_time(mtime))?;
+        fs::set_times(tmp, FileTimes::new().set_modified(mtime))?;
     }
     fs::set_permissions(tmp, src_md.permissions())?;
     Ok(total)
@@ -1086,9 +1077,8 @@ fn delete_path(
 ) -> Result<(), ExecError> {
     check_ancestors(root, &item.rel_path)?;
     let target = root.join(&item.rel_path);
-    let md = fs::symlink_metadata(&target).map_err(|e| {
-        ExecError::Failed(format!("待删除目标不可用 {}: {e}", target.display()))
-    })?;
+    let md = fs::symlink_metadata(&target)
+        .map_err(|e| ExecError::Failed(format!("待删除目标不可用 {}: {e}", target.display())))?;
     let actual_is_dir = md.is_dir() && !md.file_type().is_symlink();
     if actual_is_dir != item.is_dir {
         return failed(format!(
@@ -1189,7 +1179,7 @@ fn move_path(src: &Path, dst: &Path, is_dir: bool) -> io::Result<()> {
     }
     fs::copy(src, dst)?;
     if let Ok(mtime) = md.modified() {
-        let _ = filetime::set_file_mtime(dst, filetime::FileTime::from_system_time(mtime));
+        let _ = fs::set_times(dst, FileTimes::new().set_modified(mtime));
     }
     remove_file_force_result(src)
 }
@@ -1203,7 +1193,9 @@ fn recycle(target: &Path, is_dir: bool) -> io::Result<()> {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "找不到 HOME，无法定位回收站"))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "找不到 HOME，无法定位回收站")
+            })?;
         let trash = data_home.join("Trash");
         let files_dir = trash.join("files");
         let info_dir = trash.join("info");
@@ -1225,13 +1217,13 @@ fn recycle(target: &Path, is_dir: bool) -> io::Result<()> {
             utc_stamp_iso(SystemTime::now())
         );
         fs::write(info_dir.join(info_name), info)?;
-        return move_path(target, &dest, is_dir);
+        move_path(target, &dest, is_dir)
     }
     #[cfg(target_os = "macos")]
     {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "找不到 HOME，无法定位回收站"))?;
+        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "找不到 HOME，无法定位回收站")
+        })?;
         let trash = home.join(".Trash");
         fs::create_dir_all(&trash)?;
         let name = target
@@ -1239,7 +1231,7 @@ fn recycle(target: &Path, is_dir: bool) -> io::Result<()> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "unnamed".into());
         let dest = unique_path(trash.join(name));
-        return move_path(target, &dest, is_dir);
+        move_path(target, &dest, is_dir)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

@@ -20,3 +20,9 @@
 - 时间戳比较有容差（默认 2 秒，兼容 FAT 等粗粒度文件系统）
 - 大小写不敏感文件系统（Windows）下仅大小写不同的文件会报告冲突
 - 长路径依赖操作系统与 Rust std 的处理，未做 `\\?\` 前缀改写
+
+## 构建与 CI
+
+- `build.rs` 在编译期把 `assets/*.b64` 中的兜底字体解码到 `OUT_DIR`，`src/main.rs` 通过 `include_bytes!(concat!(env!("OUT_DIR"), ...))` 内嵌，仓库不保存二进制字体副本。
+- `CI=true` 时跳过原生错误弹窗，避免崩溃时模态框挂住自动化任务；崩溃堆栈仍写入 stderr 与系统临时目录的 `ffs-rs-crash.log`。
+- GitHub Actions：`windows.yml`（构建 + 测试 + 自动截图并回传 `screenshots/main.png`）、`ci.yml`（Linux 构建与测试）、`release.yml`（`v*` 标签打包发布）。

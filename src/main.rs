@@ -25,14 +25,13 @@
 mod engine;
 
 use engine::{
-    Action, CompareOptions, ConflictPolicy, DeletePolicy, DiffEntry, DiffKind, EntryKind,
-    PlannedAction, SyncMode, SyncReport, plan,
+    plan, Action, CompareOptions, ConflictPolicy, DeletePolicy, DiffEntry, DiffKind, EntryKind,
+    PlannedAction, SyncMode, SyncReport,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::radio::Radio;
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, StyledExt, Theme, ThemeMode, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -58,18 +57,42 @@ const TIME_TOLERANCE_SECS: u64 = 2;
 fn c(hex: u32) -> Hsla {
     rgb(hex).into()
 }
-fn col_bg() -> Hsla { c(0xf2f4f7) }
-fn col_panel() -> Hsla { c(0xffffff) }
-fn col_border() -> Hsla { c(0xd8dee6) }
-fn col_text() -> Hsla { c(0x1c2733) }
-fn col_secondary() -> Hsla { c(0x5b6b7c) }
-fn col_dim() -> Hsla { c(0x8a97a5) }
-fn col_accent() -> Hsla { c(0x0e7c5b) }
-fn col_danger() -> Hsla { c(0xc0392b) }
-fn col_warn() -> Hsla { c(0xb7791f) }
-fn col_row_alt() -> Hsla { c(0xf7f9fb) }
-fn col_row_conflict() -> Hsla { c(0xfdf0ec) }
-fn col_banner() -> Hsla { c(0xfdecea) }
+fn col_bg() -> Hsla {
+    c(0xf2f4f7)
+}
+fn col_panel() -> Hsla {
+    c(0xffffff)
+}
+fn col_border() -> Hsla {
+    c(0xd8dee6)
+}
+fn col_text() -> Hsla {
+    c(0x1c2733)
+}
+fn col_secondary() -> Hsla {
+    c(0x5b6b7c)
+}
+fn col_dim() -> Hsla {
+    c(0x8a97a5)
+}
+fn col_accent() -> Hsla {
+    c(0x0e7c5b)
+}
+fn col_danger() -> Hsla {
+    c(0xc0392b)
+}
+fn col_warn() -> Hsla {
+    c(0xb7791f)
+}
+fn col_row_alt() -> Hsla {
+    c(0xf7f9fb)
+}
+fn col_row_conflict() -> Hsla {
+    c(0xfdf0ec)
+}
+fn col_banner() -> Hsla {
+    c(0xfdecea)
+}
 
 // ---------- 界面内部枚举（镜像引擎枚举，避免要求引擎实现 Clone/Copy） ----------
 
@@ -98,7 +121,9 @@ impl ModeUi {
     fn desc(self) -> &'static str {
         match self {
             ModeUi::TwoWay => "双向：两侧互相补齐、保留较新版本，不删除任何文件。",
-            ModeUi::Mirror => "镜像：以左侧为准同步到右侧，右侧多余文件将被删除（默认移入备份目录）。",
+            ModeUi::Mirror => {
+                "镜像：以左侧为准同步到右侧，右侧多余文件将被删除（默认移入备份目录）。"
+            }
             ModeUi::Update => "更新：只把左侧新增/较新的文件复制到右侧，不删除、不回写左侧。",
         }
     }
@@ -152,7 +177,12 @@ enum Msg {
         result: Result<Vec<DiffEntry>, String>,
     },
     /// 同步进度（引擎 Progress 的字段拷贝）。
-    Progress { done: usize, total: usize, current: PathBuf, desc: String },
+    Progress {
+        done: usize,
+        total: usize,
+        current: PathBuf,
+        desc: String,
+    },
     /// 同步完成报告。
     SyncDone(SyncReport),
 }
@@ -180,10 +210,27 @@ fn pick_folder_native(side: Side, current: &str) -> Option<PathBuf> {
         Side::Left => "选择左侧目录",
         Side::Right => "选择右侧目录",
     };
-    let start = if PathBuf::from(current).is_dir() { current } else { "" };
+    let start = if PathBuf::from(current).is_dir() {
+        current
+    } else {
+        ""
+    };
     for (prog, args) in [
-        ("zenity", vec!["--file-selection", "--directory", "--title", title, "--filename", start]),
-        ("kdialog", vec!["--getexistingdirectory", start, "--title", title]),
+        (
+            "zenity",
+            vec![
+                "--file-selection",
+                "--directory",
+                "--title",
+                title,
+                "--filename",
+                start,
+            ],
+        ),
+        (
+            "kdialog",
+            vec!["--getexistingdirectory", start, "--title", title],
+        ),
     ] {
         if let Ok(out) = std::process::Command::new(prog).args(&args).output() {
             if out.status.success() {
@@ -210,24 +257,23 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             // 注册内嵌兜底字体：系统字体枚举为空/异常时首帧布局不至于 panic。
+            // 字体由 build.rs 从 assets/*.b64 解码到 OUT_DIR。
             let _ = cx.text_system().add_fonts(vec![
-                std::borrow::Cow::Borrowed(
-                    include_bytes!("../assets/DejaVuSans.ttf") as &'static [u8],
-                ),
-                std::borrow::Cow::Borrowed(
-                    include_bytes!("../assets/DejaVuSans-Bold.ttf") as &'static [u8],
-                ),
+                std::borrow::Cow::Borrowed(include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/DejaVuSans.ttf"
+                )) as &'static [u8]),
+                std::borrow::Cow::Borrowed(include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/DejaVuSans-Bold.ttf"
+                )) as &'static [u8]),
             ]);
             Theme::change(ThemeMode::Light, None, cx);
             cx.bind_keys([KeyBinding::new("alt-f4", QuitApp, None)]);
             cx.on_action(|_: &QuitApp, cx: &mut App| cx.quit());
 
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(
-                    None,
-                    size(px(1240.), px(860.)),
-                    cx,
-                )),
+                window_bounds: Some(WindowBounds::centered(None, size(px(1240.), px(860.)), cx)),
                 window_min_size: Some(size(px(960.), px(640.))),
                 ..TitleBar::window_options()
             };
@@ -236,7 +282,7 @@ fn main() {
                 cx.new(|cx| SyncApp::new(window, cx, screenshot_dir.clone()))
             }) {
                 eprintln!("打开主窗口失败: {e:#}");
-                native_error_dialog("ffs-rs 启动失败", &format!("打开主窗口失败: {e:#}"));
+                show_native_error_dialog("ffs-rs 启动失败", &format!("打开主窗口失败: {e:#}"));
             }
         });
 }
@@ -274,14 +320,32 @@ fn install_crash_handler() {
         } else {
             "<non-string panic>".into()
         };
-        let msg = format!("panic at {location}\n{payload}\n{}", std::backtrace::Backtrace::force_capture());
+        let msg = format!(
+            "panic at {location}\n{payload}\n{}",
+            std::backtrace::Backtrace::force_capture()
+        );
         use std::io::Write as _;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crash_log_path()) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(crash_log_path())
+        {
             let _ = writeln!(f, "{msg}");
         }
         eprintln!("{msg}");
-        native_error_dialog("ffs-rs 崩溃", &format!("{msg}\n日志: {}", crash_log_path().display()));
+        show_native_error_dialog(
+            "ffs-rs 崩溃",
+            &format!("{msg}\n日志: {}", crash_log_path().display()),
+        );
     }));
+}
+
+/// CI 中弹原生模态框会让任务一直挂到超时，因此仅交互式环境弹窗；
+/// 崩溃信息始终先写入 stderr 与 %TEMP%\ffs-rs-crash.log。
+fn show_native_error_dialog(title: &str, text: &str) {
+    if std::env::var_os("CI").is_none() {
+        native_error_dialog(title, text);
+    }
 }
 
 #[cfg(windows)]
@@ -289,15 +353,28 @@ fn native_error_dialog(title: &str, text: &str) {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "user32")]
     extern "system" {
-        fn MessageBoxW(hwnd: *mut core::ffi::c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
+        fn MessageBoxW(
+            hwnd: *mut core::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            utype: u32,
+        ) -> i32;
     }
     fn wide(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
     let t = wide(text);
     let cap = wide(title);
     unsafe {
-        MessageBoxW(std::ptr::null_mut(), t.as_ptr(), cap.as_ptr(), 0x10 /* MB_ICONERROR */);
+        MessageBoxW(
+            std::ptr::null_mut(),
+            t.as_ptr(),
+            cap.as_ptr(),
+            0x10, /* MB_ICONERROR */
+        );
     }
 }
 
@@ -365,9 +442,7 @@ fn direction(mode: ModeUi, kind: &DiffKind) -> (&'static str, Hsla) {
             // 更新不回写、也不覆盖右侧较新文件。
             ModeUi::Update => ("—", col_dim()),
         },
-        DiffKind::Conflict | DiffKind::TypeMismatch | DiffKind::CaseConflict => {
-            ("⚠", col_danger())
-        }
+        DiffKind::Conflict | DiffKind::TypeMismatch | DiffKind::CaseConflict => ("⚠", col_danger()),
         DiffKind::Same => ("=", col_dim()),
     }
 }
@@ -437,8 +512,22 @@ fn demo_diffs() -> Vec<DiffEntry> {
               is_dir: bool| {
         // 两侧条目类型与差异分类保持自洽；类型不一致演示为左文件、右目录。
         let (left_kind, right_kind) = match kind {
-            DiffKind::OnlyLeft => (Some(if is_dir { EntryKind::Dir } else { EntryKind::File }), None),
-            DiffKind::OnlyRight => (None, Some(if is_dir { EntryKind::Dir } else { EntryKind::File })),
+            DiffKind::OnlyLeft => (
+                Some(if is_dir {
+                    EntryKind::Dir
+                } else {
+                    EntryKind::File
+                }),
+                None,
+            ),
+            DiffKind::OnlyRight => (
+                None,
+                Some(if is_dir {
+                    EntryKind::Dir
+                } else {
+                    EntryKind::File
+                }),
+            ),
             DiffKind::TypeMismatch => (Some(EntryKind::File), Some(EntryKind::Dir)),
             _ => (Some(EntryKind::File), Some(EntryKind::File)),
         };
@@ -456,18 +545,114 @@ fn demo_diffs() -> Vec<DiffEntry> {
         }
     };
     vec![
-        mk("文档/季度报告.docx", DiffKind::LeftNewer, Some(248_320), Some(231_004), t(base + 86_400), t(base), false),
-        mk("文档/会议纪要.md", DiffKind::Same, Some(8_192), Some(8_192), t(base), t(base), false),
-        mk("照片/2026-12/IMG_2041.jpg", DiffKind::OnlyLeft, Some(4_812_544), None, t(base + 172_800), None, false),
-        mk("照片/2026-11/IMG_1980.jpg", DiffKind::RightNewer, Some(3_904_128), Some(3_904_128), t(base), t(base + 259_200), false),
-        mk("旧备份/2024归档.zip", DiffKind::OnlyRight, None, Some(128_974_848), None, t(base - 7_776_000), false),
-        mk("旧备份/说明.txt", DiffKind::OnlyRight, None, Some(1_024), None, t(base - 7_776_000), false),
-        mk("代码/main.rs", DiffKind::Conflict, Some(42_610), Some(41_208), t(base + 3_600), t(base + 7_200), false),
-        mk("代码/Cargo.toml", DiffKind::Same, Some(512), Some(512), t(base), t(base), false),
-        mk("音乐/示例歌曲.flac", DiffKind::OnlyLeft, Some(31_457_280), None, t(base + 43_200), None, false),
-        mk("新建文件夹", DiffKind::OnlyLeft, None, None, t(base + 86_400), None, true),
-        mk("临时文件.tmp", DiffKind::TypeMismatch, Some(0), None, t(base), t(base), false),
-        mk("表格/台账.xlsx", DiffKind::LeftNewer, Some(96_256), Some(88_064), t(base + 129_600), t(base + 3_600), false),
+        mk(
+            "文档/季度报告.docx",
+            DiffKind::LeftNewer,
+            Some(248_320),
+            Some(231_004),
+            t(base + 86_400),
+            t(base),
+            false,
+        ),
+        mk(
+            "文档/会议纪要.md",
+            DiffKind::Same,
+            Some(8_192),
+            Some(8_192),
+            t(base),
+            t(base),
+            false,
+        ),
+        mk(
+            "照片/2026-12/IMG_2041.jpg",
+            DiffKind::OnlyLeft,
+            Some(4_812_544),
+            None,
+            t(base + 172_800),
+            None,
+            false,
+        ),
+        mk(
+            "照片/2026-11/IMG_1980.jpg",
+            DiffKind::RightNewer,
+            Some(3_904_128),
+            Some(3_904_128),
+            t(base),
+            t(base + 259_200),
+            false,
+        ),
+        mk(
+            "旧备份/2024归档.zip",
+            DiffKind::OnlyRight,
+            None,
+            Some(128_974_848),
+            None,
+            t(base - 7_776_000),
+            false,
+        ),
+        mk(
+            "旧备份/说明.txt",
+            DiffKind::OnlyRight,
+            None,
+            Some(1_024),
+            None,
+            t(base - 7_776_000),
+            false,
+        ),
+        mk(
+            "代码/main.rs",
+            DiffKind::Conflict,
+            Some(42_610),
+            Some(41_208),
+            t(base + 3_600),
+            t(base + 7_200),
+            false,
+        ),
+        mk(
+            "代码/Cargo.toml",
+            DiffKind::Same,
+            Some(512),
+            Some(512),
+            t(base),
+            t(base),
+            false,
+        ),
+        mk(
+            "音乐/示例歌曲.flac",
+            DiffKind::OnlyLeft,
+            Some(31_457_280),
+            None,
+            t(base + 43_200),
+            None,
+            false,
+        ),
+        mk(
+            "新建文件夹",
+            DiffKind::OnlyLeft,
+            None,
+            None,
+            t(base + 86_400),
+            None,
+            true,
+        ),
+        mk(
+            "临时文件.tmp",
+            DiffKind::TypeMismatch,
+            Some(0),
+            None,
+            t(base),
+            t(base),
+            false,
+        ),
+        mk(
+            "表格/台账.xlsx",
+            DiffKind::LeftNewer,
+            Some(96_256),
+            Some(88_064),
+            t(base + 129_600),
+            t(base + 3_600),
+            false,
+        ),
     ]
 }
 
@@ -518,39 +703,54 @@ impl SyncApp {
         let screenshot_mode = screenshot_dir.is_some();
         let left_input = cx.new(|cx| {
             let s = InputState::new(window, cx).placeholder("左侧目录路径，如 D:\\资料");
-            if screenshot_mode { s.default_value("D:\\演示\\左侧目录") } else { s }
+            if screenshot_mode {
+                s.default_value("D:\\演示\\左侧目录")
+            } else {
+                s
+            }
         });
         let right_input = cx.new(|cx| {
             let s = InputState::new(window, cx).placeholder("右侧目录路径，如 E:\\备份\\资料");
-            if screenshot_mode { s.default_value("E:\\演示\\右侧目录") } else { s }
+            if screenshot_mode {
+                s.default_value("E:\\演示\\右侧目录")
+            } else {
+                s
+            }
         });
         let exclude_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("排除规则，逗号分隔")
                 .default_value("*.tmp")
         });
-        let backup_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("留空 = 右目录旁的 .ffs-backup")
-        });
+        let backup_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("留空 = 右目录旁的 .ffs-backup"));
 
         // 路径/排除规则一改，旧差异立即过期；备份路径只影响删除去向，
         // 不使差异过期，但要清掉二次确认（删除去向变了必须重新确认）。
         let mut subscriptions = Vec::new();
         for state in [&left_input, &right_input, &exclude_input] {
-            subscriptions.push(cx.subscribe_in(state, window, |this, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) && this.compared.is_some() {
-                    this.stale = true;
+            subscriptions.push(cx.subscribe_in(
+                state,
+                window,
+                |this, _, ev: &InputEvent, _, cx| {
+                    if matches!(ev, InputEvent::Change) && this.compared.is_some() {
+                        this.stale = true;
+                        this.confirm_pending = false;
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+        subscriptions.push(cx.subscribe_in(
+            &backup_input,
+            window,
+            |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
                     this.confirm_pending = false;
                     cx.notify();
                 }
-            }));
-        }
-        subscriptions.push(cx.subscribe_in(&backup_input, window, |this, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.confirm_pending = false;
-                cx.notify();
-            }
-        }));
+            },
+        ));
 
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
 
@@ -598,13 +798,24 @@ impl SyncApp {
             exclude_input,
             backup_input,
             // 截图用镜像模式，能同时展示删除方向与确认口径；正常启动默认双向（最安全）。
-            mode: if screenshot_mode { ModeUi::Mirror } else { ModeUi::TwoWay },
+            mode: if screenshot_mode {
+                ModeUi::Mirror
+            } else {
+                ModeUi::TwoWay
+            },
             conflict: ConflictUi::KeepNewer,
             use_hash: false,
             backup_on: true,
-            diffs: if screenshot_mode { demo_diffs() } else { Vec::new() },
+            diffs: if screenshot_mode {
+                demo_diffs()
+            } else {
+                Vec::new()
+            },
             compared: if screenshot_mode {
-                Some((PathBuf::from("D:\\演示\\左侧目录"), PathBuf::from("E:\\演示\\右侧目录")))
+                Some((
+                    PathBuf::from("D:\\演示\\左侧目录"),
+                    PathBuf::from("E:\\演示\\右侧目录"),
+                ))
             } else {
                 None
             },
@@ -656,7 +867,11 @@ impl SyncApp {
             self.delete_count = 0;
             return;
         }
-        let plan = plan(&self.diffs, self.mode.to_engine(), self.conflict.to_engine());
+        let plan = plan(
+            &self.diffs,
+            self.mode.to_engine(),
+            self.conflict.to_engine(),
+        );
         self.plan_len = Some(plan.len());
         self.delete_count = count_deletes(&plan);
         if self.busy == Busy::Idle {
@@ -684,7 +899,9 @@ impl SyncApp {
 
     /// 排空 channel 并处理；返回是否有状态变化需要重绘。
     fn poll_messages(&mut self) -> bool {
-        let Some(rx) = self.rx.take() else { return false };
+        let Some(rx) = self.rx.take() else {
+            return false;
+        };
         let mut msgs = Vec::new();
         while let Ok(msg) = rx.try_recv() {
             msgs.push(msg);
@@ -834,8 +1051,10 @@ impl SyncApp {
         }
         let left = self.left_input.read(cx).value().to_string();
         let right = self.right_input.read(cx).value().to_string();
-        self.left_input.update(cx, |s, cx| s.set_value(right, window, cx));
-        self.right_input.update(cx, |s, cx| s.set_value(left, window, cx));
+        self.left_input
+            .update(cx, |s, cx| s.set_value(right, window, cx));
+        self.right_input
+            .update(cx, |s, cx| s.set_value(left, window, cx));
         if self.compared.is_some() {
             self.stale = true;
         }
@@ -891,12 +1110,20 @@ impl SyncApp {
             "开始比较：{}  ↔  {}{}",
             left.display(),
             right.display(),
-            if self.use_hash { "（哈希校验）" } else { "" }
+            if self.use_hash {
+                "（哈希校验）"
+            } else {
+                ""
+            }
         ));
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = engine::compare(&left, &right, &options).map_err(|e| e.to_string());
-            let _ = tx.send(Msg::CompareDone { left, right, result });
+            let _ = tx.send(Msg::CompareDone {
+                left,
+                right,
+                result,
+            });
         });
         cx.notify();
     }
@@ -943,7 +1170,11 @@ impl SyncApp {
         }
         self.confirm_pending = false;
 
-        let plan = plan(&self.diffs, self.mode.to_engine(), self.conflict.to_engine());
+        let plan = plan(
+            &self.diffs,
+            self.mode.to_engine(),
+            self.conflict.to_engine(),
+        );
         if plan.is_empty() {
             self.push_log("计划动作为空，无需同步。");
             cx.notify();
@@ -1039,11 +1270,19 @@ impl SyncApp {
             .flex()
             .items_center()
             .gap_2()
-            .child(div().w(px(64.)).flex_shrink_0().text_sm().font_semibold().child(label))
             .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&input).w_full().h(px(34.)).disabled(busy),
-                ),
+                div()
+                    .w(px(64.))
+                    .flex_shrink_0()
+                    .text_sm()
+                    .font_semibold()
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&input).w_full().h(px(34.)).disabled(busy)),
             )
             .child(
                 Button::new(browse_id)
@@ -1367,7 +1606,13 @@ impl SyncApp {
                     .flex_shrink_0()
                     .border_b_1()
                     .border_color(col_border())
-                    .child(div().text_xs().font_semibold().text_color(col_secondary()).child("日志"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(col_secondary())
+                            .child("日志"),
+                    )
                     .child(div().flex_1())
                     .child(
                         Button::new("clear-log")
@@ -1405,18 +1650,18 @@ impl Render for SyncApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 选择器回填的路径在这里写入输入框（set_value 需要 Window）。
         if let Some(text) = self.pending_left.take() {
-            self.left_input.update(cx, |s, cx| s.set_value(text, window, cx));
+            self.left_input
+                .update(cx, |s, cx| s.set_value(text, window, cx));
         }
         if let Some(text) = self.pending_right.take() {
-            self.right_input.update(cx, |s, cx| s.set_value(text, window, cx));
+            self.right_input
+                .update(cx, |s, cx| s.set_value(text, window, cx));
         }
 
         let busy = self.busy != Busy::Idle;
         let syncing = self.busy == Busy::Syncing;
-        let can_sync = !busy
-            && self.compared.is_some()
-            && !self.stale
-            && self.plan_len.unwrap_or(0) > 0;
+        let can_sync =
+            !busy && self.compared.is_some() && !self.stale && self.plan_len.unwrap_or(0) > 0;
         let pct = if self.progress_total > 0 {
             (self.progress_done as f32 / self.progress_total as f32 * 100.0).clamp(0.0, 100.0)
         } else {
@@ -1587,17 +1832,29 @@ impl Render for SyncApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{count_deletes, default_backup_path, demo_diffs, fmt_size, parse_patterns, parse_screenshot_args};
+    use super::{
+        count_deletes, default_backup_path, demo_diffs, fmt_size, parse_patterns,
+        parse_screenshot_args,
+    };
     use crate::engine::{plan, ConflictPolicy, SyncMode};
     use std::path::{Path, PathBuf};
 
     #[test]
     fn parse_screenshot_arg() {
         let args = vec!["--screenshots".to_string(), "shots".to_string()];
-        assert_eq!(parse_screenshot_args(args.into_iter()), Some(PathBuf::from("shots")));
+        assert_eq!(
+            parse_screenshot_args(args.into_iter()),
+            Some(PathBuf::from("shots"))
+        );
         let args = vec!["--screenshots=out".to_string()];
-        assert_eq!(parse_screenshot_args(args.into_iter()), Some(PathBuf::from("out")));
-        assert_eq!(parse_screenshot_args(vec!["/music".to_string()].into_iter()), None);
+        assert_eq!(
+            parse_screenshot_args(args.into_iter()),
+            Some(PathBuf::from("out"))
+        );
+        assert_eq!(
+            parse_screenshot_args(vec!["/music".to_string()].into_iter()),
+            None
+        );
     }
 
     #[test]
@@ -1622,7 +1879,10 @@ mod tests {
 
     #[test]
     fn patterns_split_and_trim() {
-        assert_eq!(parse_patterns("*.tmp, node_modules/ ;*.log"), vec!["*.tmp", "node_modules/", "*.log"]);
+        assert_eq!(
+            parse_patterns("*.tmp, node_modules/ ;*.log"),
+            vec!["*.tmp", "node_modules/", "*.log"]
+        );
         assert!(parse_patterns("  ").is_empty());
     }
 
